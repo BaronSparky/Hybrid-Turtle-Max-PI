@@ -70,5 +70,6 @@ PATH=/usr/local/bin:/usr/bin:/bin
 # US near-close entries — weekdays 20:30 UK.
 30 20 * * 1-5  /home/nigel/hybrid-turtle/deploy/ht-cron.sh auto-trade --session=us-close
 
-# Hourly Telegram status — weekdays, top of each hour 08:00–21:00 UK.
-00 08-21 * * 1-5  /home/nigel/hybrid-turtle/deploy/ht-cron.sh hourly-status
+# Hourly Telegram status — DISABLED (too noisy; nightly + auto-trade summaries
+# cover the same ground). Re-enable by uncommenting if you want it back.
+# 00 08-21 * * 1-5  /home/nigel/hybrid-turtle/deploy/ht-cron.sh hourly-status

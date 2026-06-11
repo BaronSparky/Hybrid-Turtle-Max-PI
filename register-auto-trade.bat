@@ -34,7 +34,7 @@ echo  ==========================================================
 echo   HybridTurtle — Register Auto-Trade Tasks
 echo  ==========================================================
 echo.
-echo   This will create 7 Windows Scheduled Tasks:
+echo   This will create 6 Windows Scheduled Tasks:
 echo.
 echo     1. HybridTurtle-Scan         20:00 Mon-Fri  (evening scan)
 echo     2. HybridTurtle-Trade-UK     08:20 Mon-Fri  (UK/EU open)
@@ -42,7 +42,6 @@ echo     3. HybridTurtle-Trade-UKM    10:30 Mon-Fri  (UK/EU mid-morning)
 echo     4. HybridTurtle-Trade-US     14:45 Mon-Fri  (US open)
 echo     5. HybridTurtle-Trade-USM    17:00 Mon-Fri  (US midday)
 echo     6. HybridTurtle-Trade-USC    20:30 Mon-Fri  (US near-close)
-echo     7. HybridTurtle-HourlyStatus hourly Mon-Fri (Telegram updates)
 echo.
 echo   Requirements:
 echo     - ENABLE_AUTO_TRADING=true in .env
@@ -66,7 +65,7 @@ set "BAT=%SCRIPT_DIR%auto-trade-task.bat"
 echo.
 
 :: ── Evening Scan (20:00) ──
-echo  [1/4] Registering evening scan (20:00)...
+echo  [1/6] Registering evening scan (20:00)...
 schtasks /Delete /TN "HybridTurtle-Scan" /F >nul 2>&1
 schtasks /Create /TN "HybridTurtle-Scan" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 20:00 /TR "\"%BAT%\" scan --scheduled" /RL HIGHEST /F >nul 2>&1
 if %errorlevel% equ 0 (
@@ -76,7 +75,7 @@ if %errorlevel% equ 0 (
 )
 
 :: ── UK Entries (08:20 — 5 min after open to avoid Yahoo rate limits at 08:15) ──
-echo  [2/7] Registering UK entries (08:20)...
+echo  [2/6] Registering UK entries (08:20)...
 schtasks /Delete /TN "HybridTurtle-Trade-UK" /F >nul 2>&1
 schtasks /Create /TN "HybridTurtle-Trade-UK" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 08:20 /TR "\"%BAT%\" uk --scheduled" /RL HIGHEST /F >nul 2>&1
 if %errorlevel% equ 0 (
@@ -86,7 +85,7 @@ if %errorlevel% equ 0 (
 )
 
 :: ── UK Mid-Morning (10:30) ──
-echo  [3/7] Registering UK mid-morning (10:30)...
+echo  [3/6] Registering UK mid-morning (10:30)...
 schtasks /Delete /TN "HybridTurtle-Trade-UKM" /F >nul 2>&1
 schtasks /Create /TN "HybridTurtle-Trade-UKM" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 10:30 /TR "\"%BAT%\" uk-mid --scheduled" /RL HIGHEST /F >nul 2>&1
 if %errorlevel% equ 0 (
@@ -96,7 +95,7 @@ if %errorlevel% equ 0 (
 )
 
 :: ── US Entries (14:45) ──
-echo  [4/7] Registering US entries (14:45)...
+echo  [4/6] Registering US entries (14:45)...
 schtasks /Delete /TN "HybridTurtle-Trade-US" /F >nul 2>&1
 schtasks /Create /TN "HybridTurtle-Trade-US" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 14:45 /TR "\"%BAT%\" us --scheduled" /RL HIGHEST /F >nul 2>&1
 if %errorlevel% equ 0 (
@@ -106,7 +105,7 @@ if %errorlevel% equ 0 (
 )
 
 :: ── US Midday (17:00) ──
-echo  [5/7] Registering US midday (17:00)...
+echo  [5/6] Registering US midday (17:00)...
 schtasks /Delete /TN "HybridTurtle-Trade-USM" /F >nul 2>&1
 schtasks /Create /TN "HybridTurtle-Trade-USM" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 17:00 /TR "\"%BAT%\" us-mid --scheduled" /RL HIGHEST /F >nul 2>&1
 if %errorlevel% equ 0 (
@@ -116,7 +115,7 @@ if %errorlevel% equ 0 (
 )
 
 :: ── US Near-Close (20:30) ──
-echo  [6/7] Registering US near-close (20:30)...
+echo  [6/6] Registering US near-close (20:30)...
 schtasks /Delete /TN "HybridTurtle-Trade-USC" /F >nul 2>&1
 schtasks /Create /TN "HybridTurtle-Trade-USC" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 20:30 /TR "\"%BAT%\" us-close --scheduled" /RL HIGHEST /F >nul 2>&1
 if %errorlevel% equ 0 (
@@ -125,16 +124,9 @@ if %errorlevel% equ 0 (
     echo         FAILED — could not create US close task
 )
 
-:: ── Hourly Status (every hour during market hours) ──
-echo  [7/7] Registering hourly Telegram status...
-set "HS_BAT=%SCRIPT_DIR%hourly-status-task.bat"
+:: ── Hourly Status — REMOVED (too noisy). Delete any stale task left from
+::    a previous registration so re-running this script cleans it up. ──
 schtasks /Delete /TN "HybridTurtle-HourlyStatus" /F >nul 2>&1
-schtasks /Create /TN "HybridTurtle-HourlyStatus" /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 08:00 /RI 60 /DU 13:00 /TR "\"%HS_BAT%\" --scheduled" /RL HIGHEST /F >nul 2>&1
-if %errorlevel% equ 0 (
-    echo         OK — HybridTurtle-HourlyStatus every hour 08:00-21:00
-) else (
-    echo         FAILED — could not create hourly status task
-)
 
 echo.
 echo  ==========================================================

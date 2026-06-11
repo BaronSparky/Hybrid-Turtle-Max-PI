@@ -129,7 +129,6 @@ $taskNames = @(
   'HybridTurtle-Trade-US',
   'HybridTurtle-Trade-USM',
   'HybridTurtle-Trade-USC',
-  'HybridTurtle-HourlyStatus',
   'HybridTurtle-MondayBriefing',
   'HybridTurtle-UKBriefing',
   'HybridTurtle-USBriefing',
