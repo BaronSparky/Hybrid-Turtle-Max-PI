@@ -140,22 +140,35 @@ describe('checkSleeveLimits', () => {
   });
 
   it('returns GREEN when sleeves are within limits', () => {
-    // CORE cap=80%, HIGH_RISK cap=40% — put 70% CORE, 30% HIGH_RISK
+    // CORE cap=80%, HIGH_RISK cap=40% — fully invested (equity == invested):
+    // 70% CORE, 30% HIGH_RISK, both within caps.
     const result = checkSleeveLimits([
       makePos({ ticker: 'A', sleeve: 'CORE', entryPrice: 100, shares: 7 }),        // 700 = 70%
       makePos({ ticker: 'B', sleeve: 'HIGH_RISK', entryPrice: 100, shares: 3 }),   // 300 = 30%
-    ], 10000);
+    ], 1000);
     expect(result.status).toBe('GREEN');
   });
 
-  it('flags when a sleeve exceeds its cap', () => {
-    // HIGH_RISK has cap of ~0.35, put 90% there
+  it('flags when a sleeve exceeds its cap (fully invested)', () => {
+    // Equity == invested (1010) so the cap binds against deployed capital.
     const result = checkSleeveLimits([
       makePos({ ticker: 'A', sleeve: 'CORE', entryPrice: 10, shares: 1 }),          // 10
       makePos({ ticker: 'B', sleeve: 'HIGH_RISK', entryPrice: 100, shares: 10 }),   // 1000 = 99%
-    ], 10000);
+    ], 1010);
     expect(result.status).toBe('RED');
     expect(result.message).toContain('HIGH_RISK');
+  });
+
+  it('returns GREEN when idle cash dilutes a concentrated sleeve (equity-aware)', () => {
+    // Mirrors the live 2-position book: HIGH_RISK is 50% of *invested* value but
+    // only ~4% of equity. With idle cash in the account it must NOT flag — this
+    // matches the buy-time risk gate (risk-gates.ts Gate 3) so the monitor and
+    // the gate agree.
+    const result = checkSleeveLimits([
+      makePos({ ticker: 'A', sleeve: 'CORE', entryPrice: 100, shares: 1 }),         // 100
+      makePos({ ticker: 'B', sleeve: 'HIGH_RISK', entryPrice: 100, shares: 1 }),    // 100 = 50% invested
+    ], 2500);
+    expect(result.status).toBe('GREEN');
   });
 });
 

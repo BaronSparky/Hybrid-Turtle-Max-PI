@@ -614,7 +614,7 @@ export function checkConfigCoherence(riskProfile: RiskProfileType): HealthCheckR
   return { id: 'F', label: 'Config Coherence', category: 'Logic', status: 'GREEN', message: `Config is coherent for ${profile.name} profile` };
 }
 
-export function checkSleeveLimits(positions: HealthCheckPosition[], _equity: number): HealthCheckResult {
+export function checkSleeveLimits(positions: HealthCheckPosition[], equity: number): HealthCheckResult {
   if (positions.length === 0) {
     return { id: 'G1', label: 'Sleeve Limits', category: 'Allocation', status: 'GREEN', message: 'No open positions' };
   }
@@ -635,9 +635,15 @@ export function checkSleeveLimits(positions: HealthCheckPosition[], _equity: num
     return { id: 'G1', label: 'Sleeve Limits', category: 'Allocation', status: 'GREEN', message: 'Too few sleeves for limit check' };
   }
 
+  // Denominator matches the buy-time risk gate (risk-gates.ts Gate 3): measure
+  // each sleeve against total equity, not just deployed capital, so idle cash
+  // isn't mistaken for concentration. Falls back to invested value when equity
+  // is unknown/zero or the book is fully invested (fail-closed) — a fully
+  // deployed book stays capped exactly as before.
+  const denom = Math.max(Number.isFinite(equity) && equity > 0 ? equity : 0, totalValue);
   const breaches: string[] = [];
   for (const [sleeve, value] of Object.entries(sleeveValues)) {
-    const pct = value / totalValue;
+    const pct = value / denom;
     const cap = SLEEVE_CAPS[sleeve as keyof typeof SLEEVE_CAPS] ?? 0.80;
     if (pct > cap) {
       breaches.push(`${sleeve}: ${(pct * 100).toFixed(0)}% > ${(cap * 100).toFixed(0)}%`);
@@ -650,7 +656,7 @@ export function checkSleeveLimits(positions: HealthCheckPosition[], _equity: num
   return { id: 'G1', label: 'Sleeve Limits', category: 'Allocation', status: 'GREEN', message: 'Sleeve allocations within limits' };
 }
 
-function checkClusterConcentration(positions: HealthCheckPosition[], _equity: number, riskProfile: RiskProfileType): HealthCheckResult {
+function checkClusterConcentration(positions: HealthCheckPosition[], equity: number, riskProfile: RiskProfileType): HealthCheckResult {
   if (positions.length === 0) {
     return { id: 'G2', label: 'Cluster Concentration', category: 'Allocation', status: 'GREEN', message: 'No open positions' };
   }
@@ -673,9 +679,11 @@ function checkClusterConcentration(positions: HealthCheckPosition[], _equity: nu
     return { id: 'G2', label: 'Cluster Concentration', category: 'Allocation', status: 'GREEN', message: 'Too few clusters for concentration check' };
   }
 
+  // Equity-aware denominator (see checkSleeveLimits): idle cash is not concentration.
+  const denom = Math.max(Number.isFinite(equity) && equity > 0 ? equity : 0, totalValue);
   const breaches: string[] = [];
   for (const [cluster, value] of Object.entries(clusterValues)) {
-    const pct = value / totalValue;
+    const pct = value / denom;
     if (pct > caps.clusterCap) {
       breaches.push(`${cluster}: ${(pct * 100).toFixed(0)}% > ${(caps.clusterCap * 100).toFixed(0)}%`);
     }
@@ -687,7 +695,7 @@ function checkClusterConcentration(positions: HealthCheckPosition[], _equity: nu
   return { id: 'G2', label: 'Cluster Concentration', category: 'Allocation', status: 'GREEN', message: `Cluster concentrations within ${(caps.clusterCap * 100).toFixed(0)}% cap` };
 }
 
-function checkSectorConcentration(positions: HealthCheckPosition[], _equity: number, riskProfile: RiskProfileType): HealthCheckResult {
+function checkSectorConcentration(positions: HealthCheckPosition[], equity: number, riskProfile: RiskProfileType): HealthCheckResult {
   if (positions.length === 0) {
     return { id: 'G3', label: 'Sector Concentration', category: 'Allocation', status: 'GREEN', message: 'No open positions' };
   }
@@ -710,9 +718,11 @@ function checkSectorConcentration(positions: HealthCheckPosition[], _equity: num
     return { id: 'G3', label: 'Sector Concentration', category: 'Allocation', status: 'GREEN', message: 'Too few sectors for concentration check' };
   }
 
+  // Equity-aware denominator (see checkSleeveLimits): idle cash is not concentration.
+  const denom = Math.max(Number.isFinite(equity) && equity > 0 ? equity : 0, totalValue);
   const breaches: string[] = [];
   for (const [sector, value] of Object.entries(sectorValues)) {
-    const pct = value / totalValue;
+    const pct = value / denom;
     if (pct > caps.sectorCap) {
       breaches.push(`${sector}: ${(pct * 100).toFixed(0)}% > ${(caps.sectorCap * 100).toFixed(0)}%`);
     }
