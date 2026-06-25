@@ -45,10 +45,10 @@ node scripts/auto-migrate.mjs --quiet
 # Seed only if the ticker table looks empty (safe no-op otherwise).
 npm run db:seed || echo "  (seed skipped or already populated)"
 
-echo "=== 4/6  Making cron wrapper executable ==="
+echo "=== 4/7  Making cron wrapper executable ==="
 chmod +x deploy/ht-cron.sh
 
-echo "=== 5/6  Installing systemd service ==="
+echo "=== 5/7  Installing systemd service ==="
 sudo cp deploy/hybridturtle.service /etc/systemd/system/${SERVICE_NAME}.service
 # Scoped, passwordless restart so deploy-to-pi.ps1 can restart without a prompt.
 echo "${USER_NAME} ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE_NAME}, /usr/bin/systemctl status ${SERVICE_NAME}" \
@@ -57,7 +57,19 @@ sudo chmod 440 /etc/sudoers.d/hybridturtle-restart
 sudo systemctl daemon-reload
 sudo systemctl enable --now ${SERVICE_NAME}.service
 
-echo "=== 6/6  Installing crontab ==="
+echo "=== 6/7  Installing idle-window stop/start automation ==="
+# Stops the server overnight + weekends (outside Mon-Fri 08:00-22:00) to free
+# RAM/CPU, and starts it before the first cron each weekday. Trading cron jobs
+# run standalone and are unaffected. Revert any time with:
+#   sudo bash deploy/hybridturtle-window-revert.sh
+sudo cp deploy/hybridturtle-window.service /etc/systemd/system/hybridturtle-window.service
+sudo cp deploy/hybridturtle-window.timer   /etc/systemd/system/hybridturtle-window.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now hybridturtle-window.timer
+# Reconcile immediately so the server reflects the current window right away.
+sudo bash deploy/hybridturtle-window.sh auto
+
+echo "=== 7/7  Installing crontab ==="
 crontab deploy/hybridturtle.crontab
 echo "  Installed. Current crontab:"
 crontab -l | grep -v '^#' | grep -v '^$' || true

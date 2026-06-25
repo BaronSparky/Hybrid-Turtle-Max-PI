@@ -9,6 +9,9 @@ only installs native deps (when they change), applies DB migrations, and runs
 | `deploy-to-pi.ps1` | PC (PowerShell) | Build here, copy artifact to the Pi, restart the service |
 | `setup-pi.sh` | Pi (once) | Install deps, prep DB, install service + crontab |
 | `hybridturtle.service` | Pi | systemd unit — runs `next start` on 127.0.0.1:3000 |
+| `hybridturtle-window.{service,timer}` | Pi | Stops the server overnight/weekends, starts it before the daily crons |
+| `hybridturtle-window.sh` | Pi | Enforcer the window units run (`auto`/`up`/`down`/`status`) |
+| `hybridturtle-window-revert.sh` | Pi | One-command revert back to always-on |
 | `hybridturtle.crontab` | Pi | Lean schedule (nightly, midday-sync, watchdog) |
 | `ht-cron.sh` | Pi | Wrapper each cron job runs through (migrate + tsx + logging) |
 
@@ -117,6 +120,86 @@ places **real** Trading 212 orders — only enable it after setting
 The service runs with `Nice=10`, `CPUWeight=50`, and `MemoryMax=1500M`, and the
 schedule is deliberately sparse to minimise wake-ups. Cron job logs self-trim at
 ~5 MB. The heaviest work (`next build`) never runs on the Pi.
+
+## Stopping the idle server (overnight + weekends)
+
+All scheduled trading work runs as **standalone cron jobs** (`ht-cron.sh` ->
+`tsx src/cron/<job>.ts`) that talk to the database / Trading 212 / Yahoo
+directly. They do **not** use the `next start` HTTP server on port 3000. The only
+cron that touches the server is the `watchdog`, and only during its weekday
+daytime health probe (08:00–17:00). So the server is only needed during the
+daily cron window and can be shut down the rest of the time to free ~384 MB of
+RAM and idle CPU.
+
+`hybridturtle-window.timer` enforces this. Every 30 minutes (and shortly after
+boot) it runs `hybridturtle-window.sh auto`, which:
+
+- **starts** `hybridturtle.service` if now is **Mon–Fri 08:00–22:00** (Europe/London) —
+  i.e. up by 08:00, 20 min before the first 08:20 cron, and kept up through the
+  21:30 nightly;
+- **stops** it otherwise — overnight (22:00–08:00) and all weekend.
+
+The action is idempotent (no-op when already in the right state) and survives
+reboots. The window is derived from the active crontab; if you change the cron
+schedule, retune via the env vars at the top of `hybridturtle-window.sh`
+(`HT_WINDOW_START_HOUR` / `HT_WINDOW_STOP_HOUR`).
+
+### Install on an already-running Pi
+
+`setup-pi.sh` installs this automatically. On a Pi that's already set up, install
+it once without re-running full setup:
+
+```bash
+ssh pi "cd ~/hybrid-turtle && \
+  sudo cp deploy/hybridturtle-window.service /etc/systemd/system/ && \
+  sudo cp deploy/hybridturtle-window.timer /etc/systemd/system/ && \
+  sudo systemctl daemon-reload && \
+  sudo systemctl enable --now hybridturtle-window.timer && \
+  sudo bash deploy/hybridturtle-window.sh auto"
+```
+
+### Verify it's working
+
+```bash
+# Current window verdict + service state:
+ssh pi "cd ~/hybrid-turtle && bash deploy/hybridturtle-window.sh status"
+
+# When the next start/stop tick will fire:
+ssh pi "systemctl list-timers hybridturtle-window.timer --no-pager"
+
+# What the enforcer did last (journal):
+ssh pi "journalctl -u hybridturtle-window.service -n 20 --no-pager"
+
+# Force a check now (e.g. just after 22:00 it should stop the server):
+ssh pi "cd ~/hybrid-turtle && sudo bash deploy/hybridturtle-window.sh auto; \
+        systemctl is-active hybridturtle"
+```
+
+A representative cron still runs end-to-end while stopped — e.g. trigger the
+nightly by hand and confirm it completes and writes its log without the server:
+
+```bash
+ssh pi "systemctl stop hybridturtle; cd ~/hybrid-turtle && \
+        bash deploy/ht-cron.sh midday-sync && tail -n 20 logs/midday-sync.log"
+```
+
+### Savings while stopped
+
+The persistent `next-server` process holds roughly **~384 MB** resident plus its
+background polling; stopping it returns that RAM to the Pi and removes the idle
+CPU wake-ups for ~10 h every night and all weekend (~58 h). The enforcer itself
+is a sub-second shell check every 30 min — negligible.
+
+### Revert to always-on
+
+One command, fully reversible — does not touch trading logic, crons, or data:
+
+```bash
+ssh pi "cd ~/hybrid-turtle && sudo bash deploy/hybridturtle-window-revert.sh"
+```
+
+This disables the timer and brings the server back up 24/7. Re-enable later with
+`sudo systemctl enable --now hybridturtle-window.timer`.
 
 ## Remote dashboard access (optional)
 

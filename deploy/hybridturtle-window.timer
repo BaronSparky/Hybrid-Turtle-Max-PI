@@ -1,0 +1,26 @@
+# HybridTurtle-Max — idle-window enforcer timer.
+# Fires hybridturtle-window.service every 30 minutes (on :00 and :30) and once
+# shortly after boot. The 30-minute grid lands exactly on the two boundaries
+# that matter — 08:00 (start, 20 min before the first 08:20 cron) and 22:00
+# (stop, 30 min after the 21:30 nightly) — while the periodic + boot ticks make
+# the policy self-healing after reboots, manual starts, or deploys.
+#
+# Install: copy to /etc/systemd/system/ and `systemctl enable --now` it
+# (done by deploy/setup-pi.sh).
+
+[Unit]
+Description=HybridTurtle idle-window enforcer schedule
+
+[Timer]
+# Every 30 minutes; *:0/30 hits 08:00 and 22:00 exactly.
+OnCalendar=*:0/30
+# Reconcile quickly after a reboot so an off-window boot doesn't leave the
+# 384 MB server running until the next half-hour tick.
+OnBootSec=1min
+# If the Pi was off at a scheduled tick, run once on the next boot.
+Persistent=true
+# Spread the wake-up a touch; correctness doesn't depend on the exact second.
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,20 @@
+# HybridTurtle-Max — idle-window enforcer (oneshot).
+# Decides whether hybridturtle.service should be running right now and
+# starts/stops it accordingly. Triggered by hybridturtle-window.timer
+# (every 30 min + shortly after boot). Runs as root so it can call
+# `systemctl start/stop hybridturtle.service` without sudo.
+#
+# Install: copy to /etc/systemd/system/ (done by deploy/setup-pi.sh).
+#
+# NOTE: invoked via `/bin/bash <script>` on purpose — every deploy re-extracts
+# the Windows working tree and strips the script's execute bit, so we must not
+# rely on it being executable.
+
+[Unit]
+Description=HybridTurtle idle-window enforcer (start/stop hybridturtle.service by schedule)
+After=network-online.target hybridturtle.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /home/nigel/hybrid-turtle/deploy/hybridturtle-window.sh auto
