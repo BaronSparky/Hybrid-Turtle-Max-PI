@@ -111,6 +111,32 @@ async function runMiddaySync() {
       // Alert is already sent by syncClosedPositions — just log for the batch file
     }
 
+    // ── Account totals + equity refresh ──
+    // syncClosedPositions only reconciles open/closed positions; it does NOT
+    // refresh the cached T212 account totals (cash, invested, P&L) or
+    // User.equity. Previously those updated ONLY on a manual dashboard "Sync",
+    // so after pending orders filled the Pi kiosk showed stale equity/cash
+    // until someone pressed Sync. Refresh them here so the displayed totals
+    // track the broker intra-day. Best-effort: never blocks the sync.
+    try {
+      const { refreshBrokerAccountTotals } = await import('@/lib/broker-account-refresh');
+      const accountRefresh = await refreshBrokerAccountTotals(userId);
+      if (accountRefresh.refreshed) {
+        const totalStr = accountRefresh.combinedTotalValue != null
+          ? `equity=${accountRefresh.combinedTotalValue.toFixed(2)}`
+          : 'cached account fields only';
+        console.log(`  Account totals refreshed (${totalStr}).`);
+      } else if (accountRefresh.skippedReason) {
+        console.log(`  Account totals refresh skipped: ${accountRefresh.skippedReason}.`);
+      }
+      for (const err of accountRefresh.errors) {
+        console.warn(`  Account refresh warning: ${err}`);
+      }
+    } catch (acctErr) {
+      // Advisory — a failed account refresh must never block position sync.
+      console.warn(`  Account totals refresh failed: ${(acctErr as Error).message}`);
+    }
+
     // ── Drift detection ──
     // Compare today's open count against the most recent prior midday-sync
     // heartbeat. A swing >POSITION_DRIFT_THRESHOLD between runs is a strong

@@ -271,6 +271,43 @@ describe('Trading212Client auth scheme', () => {
   });
 });
 
+describe('Trading212Client.placeLimitOrder', () => {
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      headers: new Headers(),
+      json: async () => ({ id: 123 }),
+    } as unknown as Response));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('posts a DAY limit that bounds the buy price', async () => {
+    const client = new Trading212Client('key', 'secret', 'demo');
+    await client.placeLimitOrder({
+      quantity: 0.5,
+      limitPrice: 106,
+      ticker: 'AAPL_US_EQ',
+      timeValidity: 'DAY',
+    });
+
+    expect(fetch).toHaveBeenCalledWith(
+      'https://demo.trading212.com/api/v0/equity/orders/limit',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          quantity: 0.5,
+          limitPrice: 106,
+          ticker: 'AAPL_US_EQ',
+          timeValidity: 'DAY',
+        }),
+      }),
+    );
+  });
+});
+
 // ── mapT212Position ──
 
 describe('mapT212Position', () => {

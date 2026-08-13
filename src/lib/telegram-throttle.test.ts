@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   shouldSendThrottledAlert,
   pruneThrottleStore,
+  getTelegramNotificationMode,
+  shouldDeliverTelegramMessage,
   type ThrottleStore,
 } from './telegram';
 
@@ -66,5 +68,26 @@ describe('pruneThrottleStore', () => {
     const result = pruneThrottleStore(store, 'watchdog:dashboard', NOW, TTL);
     expect(result['watchdog:dashboard']).toBe(NOW);
     expect(Object.keys(result)).toHaveLength(1);
+  });
+});
+
+describe('Telegram notification policy', () => {
+  it('defaults to ALL for backward compatibility', () => {
+    expect(getTelegramNotificationMode(undefined)).toBe('ALL');
+    expect(getTelegramNotificationMode('unexpected')).toBe('ALL');
+  });
+
+  it('accepts TRADE_ONLY case-insensitively', () => {
+    expect(getTelegramNotificationMode('trade_only')).toBe('TRADE_ONLY');
+  });
+
+  it('allows only confirmed trade executions in TRADE_ONLY mode', () => {
+    expect(shouldDeliverTelegramMessage('TRADE_ONLY', 'TRADE_EXECUTION')).toBe(true);
+    expect(shouldDeliverTelegramMessage('TRADE_ONLY', 'GENERAL')).toBe(false);
+    expect(shouldDeliverTelegramMessage('TRADE_ONLY')).toBe(false);
+  });
+
+  it('suppresses every message in OFF mode', () => {
+    expect(shouldDeliverTelegramMessage('OFF', 'TRADE_EXECUTION')).toBe(false);
   });
 });

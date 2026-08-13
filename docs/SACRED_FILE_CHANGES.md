@@ -306,4 +306,17 @@ Each entry uses this shape (newest at top of the History section):
 - Tests: 37/37 candidate-grade tests pass (3 new: near-trigger A-grade, near-trigger NCS<80 → B, gap>1% → B). No auto-trade test changes needed — call signature preserved.
 - Author: Copilot CLI agent
 
+### 2026-08-13 — pending — auto-trade.ts: bounded limit entries, broker preflight, and fill-timeout cancellation
+
+- File(s): `src/cron/auto-trade.ts`, `src/cron/auto-trade.test.ts`
+- Why: Entries were placed as unbounded market orders, so realised fill price could exceed the anti-chase ceiling that `revalidateLivePrice` had just validated. Three further gaps: (a) a buy could double into a holding the broker already had but the DB did not track; (b) an unfilled order was abandoned resting at the broker with "DO NOT place stop"; (c) `profile_used` was hardcoded `'BALANCED'` regardless of the candidate's actual risk profile.
+- Changes:
+  - `placeMarketOrder` -> `placeLimitOrder` at `maxEntryPrice` (DAY validity). `revalidateLivePrice` now returns that ceiling — the no-chase bound when the trigger is met, else the live price.
+  - Broker position preflight: a non-zero existing quantity aborts with `BROKER_POSITION_EXISTS` (critical) instead of buying. Fill detection is now delta-based (`quantity - brokerQuantityBefore`), not absolute.
+  - Fill timeout now cancels the resting limit, then reconciles 3x against positions so a late or partial fill still receives a protective stop. `critical` is now raised only when cancellation itself failed.
+  - New `validateInstrumentCurrency` gate via the T212 instruments cache, with GBp/GBX normalisation; mismatch or missing metadata skips the candidate.
+  - `profile_used` records `candidate.riskProfile`; trade Telegram messages carry `deliveryKind: TRADE_EXECUTION | GENERAL`.
+- Behaviour preserved: Risk gates, regime checks, kill switch, health checks, earnings and cooldown blocks, position sizing, FX conversion, ISA/Invest routing, stop placement logic, and the anti-chase ceiling arithmetic are all unchanged. The change bounds the entry price and adds pre/post-trade reconciliation; it does not alter which candidates qualify.
+- Tests: `tsc --noEmit` clean. Vitest 1782/1783 pass (120/121 files). The single failure, `fetch-retry.test.ts > throws after all retries exhausted`, is pre-existing and unrelated — that file is untouched by this change (last modified 2026-05-20) and fails in isolation because its backoff exceeds the 5s vitest timeout.
+- Author: Copilot CLI agent (laptop migration commit sweep)
 <!-- Append new entries above this line. Never edit historical entries; supersede with a new entry that explains the change in understanding. -->

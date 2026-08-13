@@ -194,6 +194,13 @@ export interface T212PlaceMarketOrderRequest {
   ticker: string;         // T212 format: AAPL_US_EQ
 }
 
+export interface T212PlaceLimitOrderRequest {
+  quantity: number;       // Positive = buy, Negative = sell
+  limitPrice: number;
+  ticker: string;         // T212 format: AAPL_US_EQ
+  timeValidity: 'DAY' | 'GOOD_TILL_CANCEL';
+}
+
 export interface T212PaginatedResponse<T> {
   items: T[];
   nextPagePath: string | null;
@@ -548,6 +555,14 @@ export class Trading212Client {
    */
   async placeMarketOrder(order: T212PlaceMarketOrderRequest): Promise<T212PendingOrder> {
     return this.request<T212PendingOrder>('/equity/orders/market', {
+      method: 'POST',
+      body: order,
+    });
+  }
+
+  /** Place a Limit order. A buy fills only at limitPrice or lower. */
+  async placeLimitOrder(order: T212PlaceLimitOrderRequest): Promise<T212PendingOrder> {
+    return this.request<T212PendingOrder>('/equity/orders/limit', {
       method: 'POST',
       body: order,
     });

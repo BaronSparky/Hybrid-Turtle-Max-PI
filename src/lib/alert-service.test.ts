@@ -50,6 +50,7 @@ describe('sendAlert', () => {
     expect(sendTelegramMessage).toHaveBeenCalledWith({
       text: '⚠️ <b>Dashboard down</b>\n\nThe dashboard is unreachable.',
       parseMode: 'HTML',
+      deliveryKind: 'GENERAL',
     });
     expect(sendThrottledTelegramAlert).not.toHaveBeenCalled();
   });
@@ -72,10 +73,45 @@ describe('sendAlert', () => {
       {
         text: '⚠️ <b>Midday sync failed</b>\n\nThe intra-day sync failed.',
         parseMode: 'HTML',
+        deliveryKind: 'GENERAL',
       },
       'midday-sync:failed',
       30_000
     );
+  });
+
+  it('marks broker-confirmed position closes as trade executions', async () => {
+    const { sendAlert } = await import('./alert-service');
+
+    await sendAlert({
+      type: 'POSITION_CLOSED',
+      title: 'Position closed — AAPL sold',
+      message: 'Sold AAPL at $200.00.',
+      priority: 'INFO',
+    });
+
+    expect(sendTelegramMessage).toHaveBeenCalledWith({
+      text: '🟢 <b>Position closed — AAPL sold</b>\n\nSold AAPL at $200.00.',
+      parseMode: 'HTML',
+      deliveryKind: 'TRADE_EXECUTION',
+    });
+  });
+
+  it('does not classify a possible stop hit as a completed sale', async () => {
+    const { sendAlert } = await import('./alert-service');
+
+    await sendAlert({
+      type: 'STOP_HIT',
+      title: 'AAPL may have hit its stop',
+      message: 'Waiting for broker confirmation.',
+      priority: 'WARNING',
+    });
+
+    expect(sendTelegramMessage).toHaveBeenCalledWith({
+      text: '⚠️ <b>AAPL may have hit its stop</b>\n\nWaiting for broker confirmation.',
+      parseMode: 'HTML',
+      deliveryKind: 'GENERAL',
+    });
   });
 
   it('does not send Telegram when skipTelegram is true', async () => {

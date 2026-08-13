@@ -13,9 +13,28 @@
 import prisma from '@/lib/prisma';
 import { decryptField } from '@/lib/crypto';
 
+export type TelegramDeliveryKind = 'TRADE_EXECUTION' | 'GENERAL';
+export type TelegramNotificationMode = 'ALL' | 'TRADE_ONLY' | 'OFF';
+
 interface TelegramMessage {
   text: string;
   parseMode?: 'HTML' | 'Markdown' | 'MarkdownV2';
+  deliveryKind?: TelegramDeliveryKind;
+}
+
+export function getTelegramNotificationMode(value: string | undefined): TelegramNotificationMode {
+  const normalized = value?.trim().toUpperCase();
+  if (normalized === 'TRADE_ONLY' || normalized === 'OFF') return normalized;
+  return 'ALL';
+}
+
+export function shouldDeliverTelegramMessage(
+  mode: TelegramNotificationMode,
+  deliveryKind: TelegramDeliveryKind = 'GENERAL',
+): boolean {
+  if (mode === 'OFF') return false;
+  if (mode === 'TRADE_ONLY') return deliveryKind === 'TRADE_EXECUTION';
+  return true;
 }
 
 /**
@@ -33,6 +52,11 @@ function escapeHtml(text: string): string {
  * Automatically splits messages longer than 4096 characters.
  */
 export async function sendTelegramMessage(message: TelegramMessage): Promise<boolean> {
+  const mode = getTelegramNotificationMode(process.env.TELEGRAM_NOTIFICATION_MODE);
+  if (!shouldDeliverTelegramMessage(mode, message.deliveryKind)) {
+    return false;
+  }
+
   const credentials = await getTelegramCredentials();
   if (!credentials) {
     console.warn('Telegram credentials not configured');

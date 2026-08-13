@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { revalidateLivePrice, evaluateHealthGate, HEALTH_STALE_HOURS } from './auto-trade';
+import {
+  revalidateLivePrice,
+  evaluateHealthGate,
+  HEALTH_STALE_HOURS,
+  validateInstrumentCurrency,
+} from './auto-trade';
 
 /**
  * Auto-trade safety gate tests.
@@ -352,6 +357,9 @@ describe('auto-trade: live-price anti-chase ceiling', () => {
   it('KEEPs at exactly the no-chase ceiling (boundary is strict >)', () => {
     const decision = revalidateLivePrice(100.00, 100.00, 106.00, 5.00);
     expect(decision.action).toBe('KEEP');
+    if (decision.action === 'KEEP') {
+      expect(decision.maxEntryPrice).toBe(106.00);
+    }
   });
 
   it('SKIPs when live price has run above the no-chase ceiling since scan', () => {
@@ -385,6 +393,29 @@ describe('auto-trade: live-price anti-chase ceiling', () => {
     if (decision.action === 'SKIP') {
       expect(decision.reason).toMatch(/fell back below trigger/i);
     }
+  });
+});
+
+describe('auto-trade: Trading 212 instrument currency validation', () => {
+  it('accepts matching currencies', () => {
+    expect(validateInstrumentCurrency('AAPL_US_EQ', 'USD', 'USD').passed).toBe(true);
+  });
+
+  it('treats GBp and GBX as the same pence denomination', () => {
+    expect(validateInstrumentCurrency('AZNl_EQ', 'GBp', 'GBX').passed).toBe(true);
+  });
+
+  it('blocks a cross-listing currency mismatch', () => {
+    const result = validateInstrumentCurrency('ASML_US_EQ', 'EUR', 'USD');
+    expect(result.passed).toBe(false);
+    expect(result.reason).toContain('stock=EUR');
+    expect(result.reason).toContain('T212=USD');
+  });
+
+  it('fails closed when broker metadata is unavailable', () => {
+    const result = validateInstrumentCurrency('AAPL_US_EQ', 'USD', undefined);
+    expect(result.passed).toBe(false);
+    expect(result.reason).toMatch(/unavailable/i);
   });
 });
 

@@ -5,6 +5,7 @@ import prisma from '@/lib/prisma';
 import { calculateRMultiple, calculateGainPercent, calculateGainDollars } from '@/lib/position-sizer';
 import { getBatchPrices, getBatchQuotes, getMarketRegime, normalizeBatchPricesToGBP, getQuickPrice, getFXRate, getDailyPrices, calculateATR } from '@/lib/market-data';
 import { buildInitialRiskFields } from '@/lib/risk-fields';
+import { computeHoldingEconomics } from '@/lib/holding-economics';
 import { validateRiskGates } from '@/lib/risk-gates';
 import { apiError } from '@/lib/api-response';
 import { logEVRecord } from '@/lib/ev-tracker';
@@ -192,6 +193,19 @@ export async function GET(request: NextRequest) {
           : (p.currentStop || 0);
       const { initialRiskGBP, riskGBP } = buildInitialRiskFields(entryPriceGBP, stopGBP, p.shares);
 
+      // Fee-adjusted economics (advisory / display-only). Models the standard
+      // Trading 212 charges T212's API never itemises, so the kiosk can show
+      // whether the stop locks in real profit after costs. UK equities pay
+      // stamp duty (ETFs exempt); non-GBP instruments pay the 0.15% FX fee.
+      const economics = computeHoldingEconomics({
+        entryPriceGbp: entryPriceGBP,
+        currentPriceGbp: currentPriceGBP,
+        currentStopGbp: stopGBP,
+        shares: p.shares,
+        appliesFxFee: !isUK && priceCurrency !== 'GBP',
+        appliesStampDuty: isUK && p.stock.sleeve !== 'ETF',
+      });
+
       return {
         ...p,
         // Per-ticker prices in NATIVE currency (matches T212 display)
@@ -209,6 +223,12 @@ export async function GET(request: NextRequest) {
         initialRiskGBP,
         // Deprecated: use initialRiskGBP instead
         riskGBP,
+        // Fee-adjusted economics in GBP (advisory; see holding-economics.ts)
+        breakevenPriceGBP: economics.breakevenPriceGbp,
+        estimatedCostsGBP: economics.estimatedCostsGbp,
+        netGainGBP: economics.netGainGbp,
+        stopProfitGBP: economics.stopProfitGbp,
+        stopLocksInProfit: economics.stopLocksInProfit,
         pyramidAdds: addsMap.get(p.id) ?? 0,
         gapRisk: gapRiskMap.get(p.stock.ticker) ?? null,
         // Price source and freshness

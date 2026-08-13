@@ -63,6 +63,12 @@ import { decryptField } from '@/lib/crypto';
 import { isTodayMarketHoliday, isEarlyCloseDay } from '@/lib/market-holidays';
 import { createCronLogger } from '@/lib/cron-logger';
 import { getUKDayOfWeek, getUKTimeString } from '@/lib/uk-time';
+import {
+  indexInstruments,
+  loadT212InstrumentsCache,
+  writeT212InstrumentsCache,
+  type T212InstrumentsLookup,
+} from '@/lib/t212-instruments-cache';
 
 // ── Configuration ────────────────────────────────────────────
 
@@ -139,7 +145,7 @@ export function effectiveStopForFill(entryPrice: number, filledPrice: number, pl
  *  Pure — unit-testable without broker/network.
  */
 export type LiveRevalidationDecision =
-  | { action: 'KEEP' }
+  | { action: 'KEEP'; maxEntryPrice: number }
   | { action: 'SKIP'; reason: string };
 
 export function revalidateLivePrice(
@@ -168,8 +174,57 @@ export function revalidateLivePrice(
         reason: `Price ran above no-chase ceiling since scan (live ${livePrice.toFixed(2)} > ceiling ${noChasePrice.toFixed(2)} = trigger ${entryTrigger.toFixed(2)} + ${NO_CHASE_ATR_BOUND}×ATR ${atr.toFixed(2)})`,
       };
     }
+    return { action: 'KEEP', maxEntryPrice: noChasePrice };
   }
-  return { action: 'KEEP' };
+  return { action: 'KEEP', maxEntryPrice: livePrice };
+}
+
+function normalizeInstrumentCurrency(currency: string): string {
+  if (currency === 'GBp' || currency.toUpperCase() === 'GBX') return 'GBX';
+  return currency.toUpperCase();
+}
+
+export function validateInstrumentCurrency(
+  ticker: string,
+  stockCurrency: string | null,
+  instrumentCurrency: string | undefined,
+): { passed: boolean; reason: string } {
+  if (!stockCurrency || !instrumentCurrency) {
+    return {
+      passed: false,
+      reason: `Instrument currency unavailable for ${ticker} (stock=${stockCurrency ?? 'missing'}, T212=${instrumentCurrency ?? 'missing'})`,
+    };
+  }
+
+  const expected = normalizeInstrumentCurrency(stockCurrency);
+  const actual = normalizeInstrumentCurrency(instrumentCurrency);
+  if (expected !== actual) {
+    return {
+      passed: false,
+      reason: `Instrument currency mismatch for ${ticker} (stock=${expected}, T212=${actual})`,
+    };
+  }
+  return { passed: true, reason: '' };
+}
+
+async function getInstrumentLookup(
+  userId: string,
+  accountType: T212AccountType,
+  tradeLog: ReturnType<typeof createCronLogger>,
+): Promise<T212InstrumentsLookup | null> {
+  const cached = loadT212InstrumentsCache();
+  if (cached) return cached;
+
+  try {
+    const client = await getT212Client(userId, accountType);
+    const instruments = await client.getInstruments();
+    writeT212InstrumentsCache(instruments);
+    tradeLog.info('Trading 212 instrument cache refreshed', { count: instruments.length });
+    return indexInstruments(instruments, new Date());
+  } catch (err) {
+    tradeLog.error('Trading 212 instrument metadata unavailable', { error: (err as Error).message });
+    return null;
+  }
 }
 
 /** M-3 (2026-05-17): realised gate footprint for a just-filled trade.
@@ -398,6 +453,8 @@ async function executeTrade(
     sleeve: string;
     accountType: T212AccountType;
     rankScore: number;
+    maxEntryPrice: number;
+    riskProfile: RiskProfileType;
     atr?: number;
     adx?: number;
   },
@@ -405,10 +462,12 @@ async function executeTrade(
 ): Promise<TradeResult> {
   const { ticker, t212Ticker, entryPrice, stopPrice, shares, accountType } = candidate;
 
-  tradeLog?.info('Trade execution starting', { ticker, shares, entryPrice, stopPrice, accountType });
-  console.log(`  [TRADE] ${ticker}: ${shares} shares @ ~${entryPrice.toFixed(2)}, stop @ ${stopPrice.toFixed(2)} (${accountType})`);
+  tradeLog?.info('Trade execution starting', {
+    ticker, shares, entryPrice, maxEntryPrice: candidate.maxEntryPrice, stopPrice, accountType,
+  });
+  console.log(`  [TRADE] ${ticker}: ${shares} shares, limit ${candidate.maxEntryPrice.toFixed(2)}, stop @ ${stopPrice.toFixed(2)} (${accountType})`);
 
-  // ── Phase A: Place Market Buy ──
+  // ── Phase A: Place bounded Limit Buy ──
   let client: Trading212Client;
   try {
     client = await getT212Client(userId, accountType);
@@ -418,12 +477,33 @@ async function executeTrade(
     return { ticker, success: false, stopPlaced: false, error: msg };
   }
 
-  let buyOrder: T212PendingOrder;
+  let brokerQuantityBefore = 0;
   try {
-    buyOrder = await client.placeMarketOrder({ quantity: shares, ticker: t212Ticker });
+    const positions = await client.getPositions();
+    brokerQuantityBefore = positions.find(p => p.instrument.ticker === t212Ticker)?.quantity ?? 0;
+  } catch (err) {
+    const msg = `Broker position preflight failed: ${(err as Error).message}`;
+    await logExecution({ ticker, phase: 'BROKER_PREFLIGHT_FAILED', requestBody: JSON.stringify(candidate), accountType, error: msg });
+    return { ticker, success: false, stopPlaced: false, error: msg };
+  }
+  if (brokerQuantityBefore > 0) {
+    const msg = `Broker already holds ${brokerQuantityBefore} shares of ${t212Ticker}; reconcile the untracked holding before another buy.`;
+    await logExecution({ ticker, phase: 'BROKER_POSITION_EXISTS', requestBody: JSON.stringify(candidate), accountType, error: msg });
+    return { ticker, success: false, stopPlaced: false, error: msg, critical: true };
+  }
+
+  let buyOrder: T212PendingOrder;
+  const buyRequest = {
+    quantity: shares,
+    limitPrice: candidate.maxEntryPrice,
+    ticker: t212Ticker,
+    timeValidity: 'DAY' as const,
+  };
+  try {
+    buyOrder = await client.placeLimitOrder(buyRequest);
     await logExecution({
       ticker, phase: 'BUY_PLACED', orderId: String(buyOrder.id),
-      requestBody: JSON.stringify({ quantity: shares, ticker: t212Ticker }),
+      requestBody: JSON.stringify(buyRequest),
       responseStatus: 200, responseBody: JSON.stringify(buyOrder),
       quantity: shares, accountType,
     });
@@ -431,7 +511,7 @@ async function executeTrade(
   } catch (err) {
     const msg = err instanceof Trading212Error ? `T212 ${err.statusCode}: ${err.message}` : (err as Error).message;
     await logExecution({
-      ticker, phase: 'BUY_FAILED', requestBody: JSON.stringify({ quantity: shares, ticker: t212Ticker }),
+      ticker, phase: 'BUY_FAILED', requestBody: JSON.stringify(buyRequest),
       responseStatus: err instanceof Trading212Error ? err.statusCode : null, accountType, error: msg,
     });
     return { ticker, success: false, stopPlaced: false, error: msg };
@@ -458,8 +538,9 @@ async function executeTrade(
         try {
           const positions = await client.getPositions();
           const pos = positions.find(p => p.instrument.ticker === t212Ticker);
-          if (pos) {
-            filledQuantity = pos.quantity;
+          const newQuantity = Math.max(0, (pos?.quantity ?? 0) - brokerQuantityBefore);
+          if (pos && newQuantity > 0) {
+            filledQuantity = newQuantity;
             filledPrice = pos.averagePricePaid;
             filled = true;
             break;
@@ -469,16 +550,55 @@ async function executeTrade(
     }
   }
 
+  let cancelError: string | null = null;
+  if (!filled) {
+    try {
+      await client.cancelOrder(buyOrder.id);
+      await logExecution({
+        ticker, phase: 'BUY_CANCELLED', orderId: String(buyOrder.id),
+        requestBody: JSON.stringify({ orderId: buyOrder.id, reason: 'fill-timeout' }),
+        responseStatus: 200, quantity: shares, accountType,
+      });
+    } catch (err) {
+      cancelError = err instanceof Trading212Error
+        ? `T212 ${err.statusCode}: ${err.message}`
+        : (err as Error).message;
+      await logExecution({
+        ticker, phase: 'BUY_CANCEL_FAILED', orderId: String(buyOrder.id),
+        requestBody: JSON.stringify({ orderId: buyOrder.id, reason: 'fill-timeout' }),
+        accountType, error: cancelError,
+      });
+    }
+
+    // Cancellation can race a fill. Reconcile against positions before
+    // returning so any late or partial fill still receives a protective stop.
+    for (let attempt = 1; attempt <= 3 && !filled; attempt++) {
+      await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
+      try {
+        const positions = await client.getPositions();
+        const pos = positions.find(p => p.instrument.ticker === t212Ticker);
+        const newQuantity = Math.max(0, (pos?.quantity ?? 0) - brokerQuantityBefore);
+        if (pos && newQuantity > 0) {
+          filledQuantity = newQuantity;
+          filledPrice = pos.averagePricePaid;
+          filled = true;
+        }
+      } catch { /* retry reconciliation */ }
+    }
+  }
+
   if (!filled) {
     await logExecution({
       ticker, phase: 'BUY_TIMEOUT', orderId: String(buyOrder.id),
-      requestBody: JSON.stringify({ orderId: buyOrder.id, maxPolls: MAX_POLLS }),
-      accountType, error: `Fill not confirmed after ${MAX_POLLS} polls. DO NOT place stop.`,
+      requestBody: JSON.stringify({ orderId: buyOrder.id, maxPolls: MAX_POLLS, cancellationAttempted: true }),
+      accountType, error: `Fill not confirmed after ${MAX_POLLS} polls; limit cancellation ${cancelError ? `failed: ${cancelError}` : 'requested'}.`,
     });
     return {
       ticker, success: false, stopPlaced: false,
-      error: `Buy order ${buyOrder.id} placed but fill not confirmed after ${(MAX_POLLS * POLL_INTERVAL_MS / 1000).toFixed(0)}s. Check T212 app manually.`,
-      critical: true,
+      error: cancelError
+        ? `Buy order ${buyOrder.id} fill and cancellation are unconfirmed. Check T212 app manually.`
+        : `Buy limit ${buyOrder.id} was not filled and cancellation was requested.`,
+      critical: cancelError ? true : undefined,
     };
   }
 
@@ -661,7 +781,7 @@ async function executeTrade(
           initial_stop: actualStopPrice,
           initial_R: initialRisk,
           atr_at_entry: candidate.atr ?? null,
-          profile_used: 'BALANCED',
+          profile_used: candidate.riskProfile,
           entry_type: 'BREAKOUT',
           protectionLevel: 'INITIAL',
           source: 'auto-trade',
@@ -765,7 +885,10 @@ async function sendTradeNotification(result: TradeResult, session: string): Prom
     lines.push('', '🚨 <b>ACTION REQUIRED — check T212 app immediately</b>');
   }
 
-  await sendTelegramMessage({ text: lines.join('\n') });
+  await sendTelegramMessage({
+    text: lines.join('\n'),
+    deliveryKind: result.success ? 'TRADE_EXECUTION' : 'GENERAL',
+  });
 
   // Also create in-app alert for critical issues
   if (result.critical) {
@@ -1116,6 +1239,7 @@ async function runAutoTrade(session: Session) {
   // bypass the cache and fetch a guaranteed-fresh quote here. The extra Yahoo
   // calls are bounded by the ready-slate size (typically a handful).
   const liveRevalidationSkipped: Array<{ ticker: string; reason: string }> = [];
+  const maxEntryPriceByTicker = new Map<string, number>();
   if (session !== 'scan' && readyCandidates.length > 0) {
     const tickers = readyCandidates.map(c => c.ticker);
     const livePrices = await getBatchPrices(tickers, /* forceRefresh */ true).catch((err) => {
@@ -1128,6 +1252,8 @@ async function runAutoTrade(session: Session) {
       if (decision.action === 'SKIP') {
         liveRevalidationSkipped.push({ ticker: c.ticker, reason: decision.reason });
         readyCandidates.splice(i, 1);
+      } else {
+        maxEntryPriceByTicker.set(c.ticker, decision.maxEntryPrice);
       }
     }
     if (liveRevalidationSkipped.length > 0) {
@@ -1231,6 +1357,11 @@ async function runAutoTrade(session: Session) {
   let tradesAttempted = 0;
   let tradesExecuted = 0;
 
+  const metadataAccountType: T212AccountType = user.t212Connected ? 'invest' : 'isa';
+  const instrumentLookup = readyCandidates.length > 0
+    ? await getInstrumentLookup(userId, metadataAccountType, log)
+    : null;
+
   // Errors that mean "no point trying any more candidates this session".
   // First match aborts the loop; subsequent candidates are marked skipped.
   const TERMINAL_ERROR_PATTERNS = [
@@ -1298,6 +1429,23 @@ async function runAutoTrade(session: Session) {
 
     if (!stock?.t212Ticker) {
       skipped.push({ ticker: candidate.ticker, reason: 'No T212 ticker mapped' });
+      continue;
+    }
+
+    const instrument = instrumentLookup?.byT212Ticker.get(stock.t212Ticker);
+    const currencyValidation = validateInstrumentCurrency(
+      stock.t212Ticker,
+      stock.currency,
+      instrument?.currencyCode,
+    );
+    if (!currencyValidation.passed) {
+      skipped.push({ ticker: candidate.ticker, reason: currencyValidation.reason });
+      continue;
+    }
+
+    const maxEntryPrice = maxEntryPriceByTicker.get(candidate.ticker);
+    if (maxEntryPrice === undefined) {
+      skipped.push({ ticker: candidate.ticker, reason: 'Validated entry ceiling unavailable' });
       continue;
     }
 
@@ -1383,6 +1531,8 @@ async function runAutoTrade(session: Session) {
       sleeve: candidate.sleeve,
       accountType,
       rankScore: candidate.rankScore,
+      maxEntryPrice,
+      riskProfile,
       atr: candidate.technicals?.atr,
       adx: candidate.technicals?.adx,
     }, log);

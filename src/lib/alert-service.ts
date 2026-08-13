@@ -137,7 +137,11 @@ export async function sendAlert(payload: AlertPayload): Promise<void> {
     try {
       const emoji = priorityEmoji(payload.priority);
       const telegramText = `${emoji} <b>${escapeHtml(payload.title)}</b>\n\n${escapeHtml(payload.message)}`;
-      const telegramMessage = { text: telegramText, parseMode: 'HTML' as const };
+      const telegramMessage = {
+        text: telegramText,
+        parseMode: 'HTML' as const,
+        deliveryKind: payload.type === 'POSITION_CLOSED' ? 'TRADE_EXECUTION' as const : 'GENERAL' as const,
+      };
       if (payload.telegramDedupeKey) {
         await sendThrottledTelegramAlert(telegramMessage, payload.telegramDedupeKey, payload.telegramThrottleMs);
       } else {
