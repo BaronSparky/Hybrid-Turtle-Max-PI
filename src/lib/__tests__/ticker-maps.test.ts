@@ -23,7 +23,7 @@ describe('Shared ticker maps', () => {
   it('toYahooTicker uses map for known tickers', () => {
     expect(toYahooTicker('GSK')).toBe('GSK.L');
     expect(toYahooTicker('SAP')).toBe('SAP.DE');
-    expect(toYahooTicker('NVO')).toBe('NOVO-B.CO');
+    expect(toYahooTicker('NOVN')).toBe('NOVN.SW');
     expect(toYahooTicker('WLTW')).toBe('WTW');
   });
 
@@ -63,5 +63,35 @@ describe('Shared ticker maps', () => {
     expect(toEodhdTicker('ASML.AS')).toBe('ASML.AS');
     expect(toEodhdTicker('MC.PA')).toBe('MC.PA');
     expect(toEodhdTicker('ROG.SW')).toBe('ROG.SW');
+  });
+});
+
+describe('ADR rows resolve to their US listing (currency-mismatch regression)', () => {
+  // These Stock rows execute on T212 as *_US_EQ in USD. Mapping them to a home
+  // listing quoted in EUR/DKK/GBX makes the breakout trigger, ATR and no-chase
+  // ceiling disagree with the fill, stop and P&L — that is what produced the
+  // ASML 2026-06-30 phantom "14.12% slippage" and its 12%-too-tight stop.
+  const ADR_ROWS = ['ASML', 'NVO', 'RIO'] as const;
+
+  it.each(ADR_ROWS)('%s is absent from both exchange-suffix maps', (db) => {
+    expect(YAHOO_TICKER_MAP).not.toHaveProperty(db);
+    expect(EODHD_TICKER_MAP).not.toHaveProperty(db);
+  });
+
+  it.each(ADR_ROWS)('%s resolves to its bare USD symbol on Yahoo', (db) => {
+    expect(toYahooTicker(db)).toBe(db);
+  });
+
+  it.each(ADR_ROWS)('%s resolves to the .US listing on EODHD', (db) => {
+    expect(toEodhdTicker(db)).toBe(`${db}.US`);
+  });
+
+  it('leaves the separate RIO.L UK row pointing at the LSE listing', () => {
+    expect(toYahooTicker('RIO.L')).toBe('RIO.L');
+    expect(toEodhdTicker('RIO.L')).toBe('RIO.LSE');
+  });
+
+  it('still honours an explicit yahooTicker override for an ADR row', () => {
+    expect(toYahooTicker('RIO', 'RIO.L')).toBe('RIO.L');
   });
 });
