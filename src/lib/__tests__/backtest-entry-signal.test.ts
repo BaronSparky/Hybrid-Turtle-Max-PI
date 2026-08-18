@@ -2,8 +2,8 @@ import { describe, it, expect } from 'vitest';
 import { byDayStats, type Signal } from '../../../scripts/backtest-entry-signal';
 
 const sig = (date: string, excess: number): Signal => ({
-  symbol: 'X', sleeve: 'CORE', date: new Date(date), close: 100, atrPercent: 3,
-  extensionAtr: 0.1, runup20: 5, fwdExcess: excess, spyAboveMa200: true,
+  symbol: 'X', sleeve: 'CORE', date: new Date(date), close: 100, atrPercent: 3, atr: 3,
+  extensionAtr: 0.1, runup20: 5, fwdExcess: excess, spyAboveMa200: true, forward: [],
 });
 
 describe('byDayStats — clustering correction', () => {

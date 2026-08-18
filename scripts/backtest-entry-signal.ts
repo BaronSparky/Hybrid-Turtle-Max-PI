@@ -53,8 +53,6 @@ const prisma = new PrismaClient();
  *   npx tsx scripts/backtest-entry-signal.ts --horizon=10 --limit=200
  */
 
-type Bar = { date: Date; high: number; low: number; close: number; volume: number };
-
 function arg(name: string, fallback: number): number {
   const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
   if (!hit) return fallback;
@@ -69,18 +67,25 @@ const LIMIT = arg('limit', Number.MAX_SAFE_INTEGER);
 const WINDOW = arg('window', 400);
 const MIN_HISTORY = 250;
 
+export type Bar = { date: Date; high: number; low: number; close: number; volume: number };
+
 export interface Signal {
   symbol: string;
   sleeve: string;
   date: Date;
   close: number;
   atrPercent: number;
+  /** ATR at the signal bar, in price units — the unit stops are sized in. */
+  atr: number;
   /** How far above the trigger the entry sits, in ATR units (0 = at trigger). */
   extensionAtr: number;
   /** Prior 20-day run-up in %, the "buying exhaustion" measure. */
   runup20: number;
   fwdExcess: number;
   spyAboveMa200: boolean;
+  /** Chronological bars AFTER the signal bar, for exit simulation. Empty
+   *  unless generateSignals was called with captureForward > 0. */
+  forward: Bar[];
 }
 
 const mean = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
@@ -124,6 +129,28 @@ function header(title: string): void {
 
 async function main(): Promise<void> {
   console.log(`Phase 2 — entry signal backtest (horizon ${HORIZON}d, window ${WINDOW})\n`);
+  const signals = await generateSignals({ limit: LIMIT, horizon: HORIZON, window: WINDOW });
+  console.log(`\nTotal signals: ${signals.length}\n${'='.repeat(96)}`);
+  if (signals.length === 0) { await prisma.$disconnect(); return; }
+  await runReports(signals);
+  await prisma.$disconnect();
+}
+
+/**
+ * Generate entry signals across stored history.
+ * Shared with backtest-exit-rules.ts so both scripts test the SAME rule — a
+ * duplicated loop would silently drift from the production replication.
+ */
+export async function generateSignals(opts: {
+  limit?: number; horizon?: number; window?: number;
+  /** Capture up to this many chronological bars after each signal, for exit
+   *  simulation. 0 keeps memory down when only entry stats are needed. */
+  captureForward?: number;
+} = {}): Promise<Signal[]> {
+  const horizon = opts.horizon ?? HORIZON;
+  const win = opts.window ?? WINDOW;
+  const limit = opts.limit ?? Number.MAX_SAFE_INTEGER;
+  const capture = opts.captureForward ?? 0;
 
   // Dynamic so the pre-cache suppression above takes effect first.
   const { calculateMA, calculateATR, calculateADX, getPriorNDayHigh, calculate20DayHigh } =
@@ -140,14 +167,14 @@ async function main(): Promise<void> {
   const spyTimes = spyAsc.map((b) => b.date.getTime());
   console.log(`SPY: ${spyAsc.length} bars`);
 
-  /** SPY return over HORIZON trading days measured from the bar on/before `t`,
-   *  matching how the stock leg is measured (signal-bar close -> HORIZON later). */
+  /** SPY return over `horizon` trading days measured from the bar on/before `t`,
+   *  matching how the stock leg is measured (signal-bar close -> horizon later). */
   function spyForward(t: number): number | null {
     let lo = 0, hi = spyTimes.length;
     while (lo < hi) { const mid = (lo + hi) >> 1; if (spyTimes[mid] <= t) lo = mid + 1; else hi = mid; }
     const idx = lo - 1;
-    if (idx < 0 || idx + HORIZON >= spyAsc.length) return null;
-    return (spyAsc[idx + HORIZON].close - spyAsc[idx].close) / spyAsc[idx].close * 100;
+    if (idx < 0 || idx + horizon >= spyAsc.length) return null;
+    return (spyAsc[idx + horizon].close - spyAsc[idx].close) / spyAsc[idx].close * 100;
   }
   /** Is SPY above its 200-day MA (+2% chop band) as of time t? */
   function spyRegimeBullish(t: number): boolean {
@@ -169,7 +196,7 @@ async function main(): Promise<void> {
   const stocks = await prisma.stock.findMany({ select: { ticker: true, sleeve: true } });
   const sleeveByTicker = new Map(stocks.map((s) => [s.ticker, s.sleeve]));
 
-  const targets = instruments.slice(0, LIMIT);
+  const targets = instruments.slice(0, limit);
   console.log(`Instruments to scan: ${targets.length}\n`);
 
   const signals: Signal[] = [];
@@ -184,7 +211,7 @@ async function main(): Promise<void> {
       orderBy: { date: 'desc' },
       select: { date: true, high: true, low: true, close: true, adjustedClose: true, volume: true },
     });
-    if (rows.length < MIN_HISTORY + HORIZON) continue;
+    if (rows.length < MIN_HISTORY + horizon) continue;
 
     // Newest-first, matching what production's getDailyPrices returns.
     const bars: Bar[] = rows.map((r) => ({
@@ -198,8 +225,8 @@ async function main(): Promise<void> {
     const sleeve = sleeveByTicker.get(inst.symbol) ?? 'CORE';
     const atrCap = sleeve === 'HIGH_RISK' ? ATR_VOLATILITY_CAP_HIGH_RISK : ATR_VOLATILITY_CAP_ALL;
 
-    for (let i = HORIZON; i + MIN_HISTORY < bars.length; i++) {
-      const asOf = bars.slice(i, i + WINDOW);
+    for (let i = horizon; i + MIN_HISTORY < bars.length; i++) {
+      const asOf = bars.slice(i, i + win);
       const price = asOf[0].close;
       if (!(price > 0)) continue;
 
@@ -231,7 +258,7 @@ async function main(): Promise<void> {
       const extensionAtr = (price - trigger) / atr;
       if (extensionAtr > NO_CHASE_ATR_BOUND) continue; // anti-chase ceiling
 
-      const fwd = (bars[i - HORIZON].close - price) / price * 100;
+      const fwd = (bars[i - horizon].close - price) / price * 100;
       const t = asOf[0].date.getTime();
       const spyFwd = spyForward(t);
       if (spyFwd === null) continue;
@@ -239,17 +266,25 @@ async function main(): Promise<void> {
       const back = Math.min(i + 20, bars.length - 1);
       const runup20 = bars[back].close > 0 ? (price - bars[back].close) / bars[back].close * 100 : 0;
 
+      // Bars after the signal, oldest-first, for exit simulation.
+      let forward: Bar[] = [];
+      if (capture > 0) {
+        const from = Math.max(0, i - capture);
+        forward = bars.slice(from, i).reverse();
+      }
+
       signals.push({
-        symbol: inst.symbol, sleeve, date: asOf[0].date, close: price, atrPercent,
+        symbol: inst.symbol, sleeve, date: asOf[0].date, close: price, atrPercent, atr,
         extensionAtr, runup20, fwdExcess: fwd - spyFwd,
-        spyAboveMa200: spyRegimeBullish(t),
+        spyAboveMa200: spyRegimeBullish(t), forward,
       });
     }
   }
 
-  console.log(`\nTotal signals: ${signals.length}\n${'='.repeat(96)}`);
-  if (signals.length === 0) { await prisma.$disconnect(); return; }
+  return signals;
+}
 
+async function runReports(signals: Signal[]): Promise<void> {
   header('BASELINE — the live entry rule as implemented');
   report('all signals', signals);
 
@@ -306,7 +341,14 @@ async function main(): Promise<void> {
 
   console.log(`\nGate: positive byDay mean with byDay t > 2 over 200+ signals, not confined to one year.`);
   console.log(`The TEST row is the one that counts — TRAIN informed the thresholds.`);
-  await prisma.$disconnect();
+}
+
+/** Exported so backtest-exit-rules.ts applies the identical entry tilt. */
+export function comboFilter(signals: Signal[]): (s: Signal) => boolean {
+  const train = signals.filter((s) => s.date.getUTCFullYear() < 2025);
+  const runups = train.map((s) => s.runup20).sort((a, b) => a - b);
+  const cut = runups.length ? runups[Math.floor(runups.length * 0.5)] : 0;
+  return (s: Signal) => s.spyAboveMa200 && s.runup20 >= cut && s.sleeve !== 'HIGH_RISK';
 }
 
 // Only run when invoked directly, so importing this module for tests does not
