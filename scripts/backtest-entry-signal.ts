@@ -1,15 +1,15 @@
 import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
-import {
-  calculateMA,
-  calculateATR,
-  calculateADX,
-  getPriorNDayHigh,
-  calculate20DayHigh,
-} from '../src/lib/market-data';
 import { calculateAdaptiveBuffer } from '../src/lib/modules/adaptive-atr-buffer';
 import { NO_CHASE_ATR_BOUND } from '../src/lib/entry-quality-engine';
 import { ATR_VOLATILITY_CAP_ALL, ATR_VOLATILITY_CAP_HIGH_RISK } from '../src/types';
+
+// market-data.ts kicks off a background pre-cache of the whole universe on
+// import (~1,100 Yahoo fetches, ~7 minutes). This backtest is deliberately
+// offline, so suppress it. Must be set BEFORE that module is loaded, which is
+// why market-data is imported dynamically inside main() rather than statically
+// (ES imports are hoisted and would run before this assignment).
+process.env.HYBRIDTURTLE_SKIP_STARTUP_PRECACHE = 'true';
 
 const prisma = new PrismaClient();
 
@@ -124,6 +124,10 @@ function header(title: string): void {
 
 async function main(): Promise<void> {
   console.log(`Phase 2 — entry signal backtest (horizon ${HORIZON}d, window ${WINDOW})\n`);
+
+  // Dynamic so the pre-cache suppression above takes effect first.
+  const { calculateMA, calculateATR, calculateADX, getPriorNDayHigh, calculate20DayHigh } =
+    await import('../src/lib/market-data');
 
   const spyInst = await prisma.instrument.findUnique({ where: { symbol: 'SPY' }, select: { id: true } });
   if (!spyInst) throw new Error('SPY instrument missing — run seed-instruments-from-stocks.ts');
