@@ -49,30 +49,53 @@ const LIMIT = arg('limit', Number.MAX_SAFE_INTEGER);
 const SLEEP_MS = arg('sleep', 1500);
 /** Below this many stored bars a symbol is treated as not yet backfilled. */
 const MIN_BARS = arg('min-bars', 200);
+/**
+ * A symbol is also refetched when its newest stored bar is older than this,
+ * regardless of how many bars it has. Without this, a row carrying a stale
+ * partial history looks "done" purely on count: the original scaffolding rows
+ * (AAPL, MSFT, SPY) each held 276 bars ending weeks early, so a count-only
+ * check skipped them and silently truncated every SPY-relative measurement.
+ */
+const MAX_AGE_DAYS = arg('max-age-days', 5);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function main(): Promise<void> {
   console.log(
     `mode=${APPLY ? 'APPLY' : 'DRY-RUN'} range=${RANGE} batch=${BATCH} sleep=${SLEEP_MS}ms ` +
-    `min-bars=${MIN_BARS}${FORCE ? ' FORCE' : ''}\n`,
+    `min-bars=${MIN_BARS} max-age-days=${MAX_AGE_DAYS}${FORCE ? ' FORCE' : ''}\n`,
   );
 
   const instruments = await prisma.instrument.findMany({
     where: { isActive: true },
-    select: { symbol: true, _count: { select: { dailyBars: true } } },
+    select: { id: true, symbol: true, _count: { select: { dailyBars: true } } },
     orderBy: { symbol: 'asc' },
   });
 
+  // Newest stored bar per instrument, so a stale partial history is refetched
+  // even when its bar count looks sufficient.
+  const latest = await prisma.dailyBar.groupBy({
+    by: ['instrumentId'],
+    _max: { date: true },
+  });
+  const newestBar = new Map(latest.map((r) => [r.instrumentId, r._max.date]));
+  const cutoff = new Date(Date.now() - MAX_AGE_DAYS * 86_400_000);
+
+  const isStale = (id: string) => {
+    const d = newestBar.get(id);
+    return !d || d < cutoff;
+  };
+
   const needed = FORCE
     ? instruments
-    : instruments.filter((i) => i._count.dailyBars < MIN_BARS);
+    : instruments.filter((i) => i._count.dailyBars < MIN_BARS || isStale(i.id));
   const target = needed.slice(0, LIMIT).map((i) => i.symbol);
 
   const barsBefore = await prisma.dailyBar.count();
+  const staleCount = instruments.filter((i) => i._count.dailyBars >= MIN_BARS && isStale(i.id)).length;
   console.log(`Active instruments : ${instruments.length}`);
   console.log(`Already backfilled : ${instruments.length - needed.length}`);
-  console.log(`Needing bars       : ${needed.length}`);
+  console.log(`Needing bars       : ${needed.length}${staleCount > 0 ? ` (${staleCount} stale despite bar count)` : ''}`);
   console.log(`This run           : ${target.length}`);
   console.log(`DailyBar rows now  : ${barsBefore.toLocaleString()}\n`);
 
