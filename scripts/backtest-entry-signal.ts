@@ -67,7 +67,7 @@ const LIMIT = arg('limit', Number.MAX_SAFE_INTEGER);
 const WINDOW = arg('window', 400);
 const MIN_HISTORY = 250;
 
-export type Bar = { date: Date; high: number; low: number; close: number; volume: number };
+export type Bar = { date: Date; open: number; high: number; low: number; close: number; volume: number };
 
 export interface Signal {
   symbol: string;
@@ -77,6 +77,9 @@ export interface Signal {
   atrPercent: number;
   /** ATR at the signal bar, in price units — the unit stops are sized in. */
   atr: number;
+  /** The breakout trigger price. Live orders are placed against this, not the
+   *  signal bar's close, so it is needed to model entry friction honestly. */
+  trigger: number;
   /** How far above the trigger the entry sits, in ATR units (0 = at trigger). */
   extensionAtr: number;
   /** Prior 20-day run-up in %, the "buying exhaustion" measure. */
@@ -209,13 +212,14 @@ export async function generateSignals(opts: {
     const rows = await prisma.dailyBar.findMany({
       where: { instrumentId: inst.id },
       orderBy: { date: 'desc' },
-      select: { date: true, high: true, low: true, close: true, adjustedClose: true, volume: true },
+      select: { date: true, open: true, high: true, low: true, close: true, adjustedClose: true, volume: true },
     });
     if (rows.length < MIN_HISTORY + horizon) continue;
 
     // Newest-first, matching what production's getDailyPrices returns.
     const bars: Bar[] = rows.map((r) => ({
       date: r.date,
+      open: Number(r.open),
       high: Number(r.high),
       low: Number(r.low),
       close: Number(r.adjustedClose ?? r.close),
@@ -274,7 +278,7 @@ export async function generateSignals(opts: {
       }
 
       signals.push({
-        symbol: inst.symbol, sleeve, date: asOf[0].date, close: price, atrPercent, atr,
+        symbol: inst.symbol, sleeve, date: asOf[0].date, close: price, atrPercent, atr, trigger,
         extensionAtr, runup20, fwdExcess: fwd - spyFwd,
         spyAboveMa200: spyRegimeBullish(t), forward,
       });

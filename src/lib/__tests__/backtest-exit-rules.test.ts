@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { simulate } from '../../../scripts/backtest-exit-rules';
+import { simulate, resolveEntry } from '../../../scripts/backtest-exit-rules';
 import type { Bar } from '../../../scripts/backtest-entry-signal';
 
-const bar = (high: number, low: number, close: number): Bar =>
-  ({ date: new Date('2026-01-01'), high, low, close, volume: 1000 });
+const bar = (high: number, low: number, close: number, open = close): Bar =>
+  ({ date: new Date('2026-01-01'), open, high, low, close, volume: 1000 });
 
 // entry 100, atr 10 => with stopAtr 1.5, R = 15, stop = 85
 const ENTRY = 100;
@@ -78,5 +78,69 @@ describe('simulate — exit rule engine', () => {
   it('rejects degenerate inputs rather than fabricating a result', () => {
     expect(simulate(ENTRY, 0, [bar(110, 99, 109)], { name: 'x', stopAtr: 1.5, trailAtr: 1.5, gateR: null })).toBeNull();
     expect(simulate(ENTRY, ATR, [], { name: 'x', stopAtr: 1.5, trailAtr: 1.5, gateR: null })).toBeNull();
+  });
+});
+
+describe('costs', () => {
+  const rule = { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null, timeExit: 1 };
+
+  it('subtracts the round-trip cost from the outcome', () => {
+    const bars = [bar(130, 99, 130)];
+    const gross = simulate(ENTRY, ATR, bars, rule, 0)!;
+    const net = simulate(ENTRY, ATR, bars, rule, 50)!;
+    // 50bps of price 100 = 0.5; R = 15 => 0.0333R
+    expect(gross - net).toBeCloseTo(0.5 / 15, 6);
+  });
+
+  it('hurts narrow stops more than wide ones for the same cash cost', () => {
+    const bars = [bar(130, 99, 130)];
+    const narrowDrag = simulate(ENTRY, ATR, bars, { ...rule, stopAtr: 1.5 }, 50)!
+      - simulate(ENTRY, ATR, bars, { ...rule, stopAtr: 1.5 }, 0)!;
+    const wideDrag = simulate(ENTRY, ATR, bars, { ...rule, stopAtr: 3.0 }, 50)!
+      - simulate(ENTRY, ATR, bars, { ...rule, stopAtr: 3.0 }, 0)!;
+    expect(Math.abs(narrowDrag)).toBeGreaterThan(Math.abs(wideDrag));
+  });
+
+  it('applies cost to losing trades too', () => {
+    const bars = [bar(101, 84, 86)];
+    expect(simulate(ENTRY, ATR, bars, { ...rule, timeExit: undefined }, 50)!).toBeLessThan(-1);
+  });
+});
+
+describe('resolveEntry — realistic fill modelling', () => {
+  const base = { close: 100, atr: 10, trigger: 98 };
+  const fwd = (openPrice: number) => [bar(105, 95, 102, openPrice), bar(106, 96, 103, 101)];
+
+  it('uses the signal-bar close when idealised', () => {
+    const r = resolveEntry({ ...base, forward: fwd(101) }, { entry: 'close', costBps: 0, enforceChase: false });
+    expect(r!.entry).toBe(100);
+    expect(r!.forward).toHaveLength(2);
+  });
+
+  it('fills at the next bar open and consumes that bar', () => {
+    const r = resolveEntry({ ...base, forward: fwd(101) }, { entry: 'nextOpen', costBps: 0, enforceChase: false });
+    expect(r!.entry).toBe(101);
+    expect(r!.forward).toHaveLength(1); // entry bar is no longer available to exit on
+  });
+
+  it('skips the trade when the open gaps above the no-chase ceiling', () => {
+    // ceiling = trigger 98 + 1.2*10 = 110; an open of 115 cannot fill a bounded limit
+    const r = resolveEntry({ ...base, forward: fwd(115) }, { entry: 'nextOpen', costBps: 0, enforceChase: true });
+    expect(r).toBeNull();
+  });
+
+  it('still fills a gap-up that stays under the ceiling', () => {
+    const r = resolveEntry({ ...base, forward: fwd(109) }, { entry: 'nextOpen', costBps: 0, enforceChase: true });
+    expect(r!.entry).toBe(109);
+  });
+
+  it('takes the gapped fill when the chase guard is disabled', () => {
+    const r = resolveEntry({ ...base, forward: fwd(115) }, { entry: 'nextOpen', costBps: 0, enforceChase: false });
+    expect(r!.entry).toBe(115);
+  });
+
+  it('returns null when there is no next bar to fill on', () => {
+    const r = resolveEntry({ ...base, forward: [] }, { entry: 'nextOpen', costBps: 0, enforceChase: true });
+    expect(r).toBeNull();
   });
 });

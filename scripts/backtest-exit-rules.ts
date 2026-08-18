@@ -40,12 +40,40 @@ const prisma = new PrismaClient();
  */
 
 const MAX_HOLD = 60;
+/** Anti-chase ceiling above the trigger, mirroring entry-quality-engine. */
+const NO_CHASE_ATR = 1.2;
 
 function arg(name: string, fallback: number): number {
   const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
   if (!hit) return fallback;
   const n = Number(hit.split('=')[1]);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * Execution friction.
+ *
+ * The idealised backtest enters at the signal bar's CLOSE. Live, the scan runs
+ * on closing data and the auto-trade session places its order in the FOLLOWING
+ * session, so the real fill is a bar later and can gap. Two further costs are
+ * unavoidable on this broker: an FX fee on non-GBP instruments (0.15% each way)
+ * and the bid/ask spread.
+ *
+ * `nextOpen` therefore models: fill at the next bar's open, skip the trade if
+ * that open is already above the no-chase ceiling (trigger + 1.2 ATR), and
+ * charge a round-trip cost in basis points of price.
+ *
+ * Note the cost is charged in PRICE terms and then converted to R, so a wider
+ * stop absorbs fixed costs better: 50bps against a 5% stop is 0.10R, but only
+ * 0.05R against a 10% stop.
+ */
+export interface Friction {
+  /** 'close' = idealised same-bar fill. 'nextOpen' = realistic next-session fill. */
+  entry: 'close' | 'nextOpen';
+  /** Round-trip cost (FX fee + spread) in basis points of entry price. */
+  costBps: number;
+  /** Skip the trade when the fill price would breach the anti-chase ceiling. */
+  enforceChase: boolean;
 }
 
 interface ExitRule {
@@ -76,25 +104,43 @@ const RULES: ExitRule[] = [
   { name: 'J  3.0ATR, no trail, hold 40d', stopAtr: 3.0, trailAtr: 99, gateR: null, timeExit: 40 },
 ];
 
+/**
+ * Resolve the realistic fill for a signal under a friction model.
+ * Returns null when the trade would not have been taken at all.
+ */
+export function resolveEntry(s: Pick<Signal, 'close' | 'atr' | 'trigger' | 'forward'>, f: Friction):
+  { entry: number; forward: Bar[] } | null {
+  if (f.entry === 'close') return { entry: s.close, forward: s.forward };
+  if (s.forward.length < 2) return null;
+  const fill = s.forward[0].open;
+  if (!(fill > 0)) return null;
+  // Live places a bounded limit order; a gap above the ceiling simply does not fill.
+  if (f.enforceChase && fill > s.trigger + NO_CHASE_ATR * s.atr) return null;
+  return { entry: fill, forward: s.forward.slice(1) };
+}
+
 /** Simulate one rule on one signal. Returns the outcome in R. */
-export function simulate(entry: number, atr: number, forward: Bar[], rule: ExitRule): number | null {
+export function simulate(entry: number, atr: number, forward: Bar[], rule: ExitRule, costBps = 0): number | null {
   if (!(atr > 0) || !(entry > 0) || forward.length === 0) return null;
   const R = rule.stopAtr * atr;
   let stop = entry - R;
   let highClose = entry;
 
+  // Round-trip cost expressed in R, so it scales correctly against stop width.
+  const costR = (costBps / 10_000) * entry / R;
+
   const limit = Math.min(forward.length, rule.timeExit ?? MAX_HOLD);
   for (let k = 0; k < limit; k++) {
     const b = forward[k];
     // Stop assumed to fill before any target on the same bar.
-    if (b.low <= stop) return (stop - entry) / R;
-    if (rule.targetR && b.high >= entry + rule.targetR * R) return rule.targetR;
+    if (b.low <= stop) return (stop - entry) / R - costR;
+    if (rule.targetR && b.high >= entry + rule.targetR * R) return rule.targetR - costR;
     if (b.close > highClose) highClose = b.close;
     if (rule.gateR !== null && (highClose - entry) / R >= rule.gateR) {
       stop = Math.max(stop, highClose - rule.trailAtr * atr);
     }
   }
-  return (forward[limit - 1].close - entry) / R;
+  return (forward[limit - 1].close - entry) / R - costR;
 }
 
 const mean = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
@@ -133,7 +179,7 @@ function line(label: string, rows: { date: Date; r: number }[]): void {
 }
 
 async function main(): Promise<void> {
-  console.log('Phase 2b — exit rules across the full signal set\n');
+  console.log('Phase 2b — exit rules with execution friction\n');
 
   const signals = await generateSignals({ limit: arg('limit', Number.MAX_SAFE_INTEGER), captureForward: MAX_HOLD });
   console.log(`\nSignals: ${signals.length}`);
@@ -144,25 +190,51 @@ async function main(): Promise<void> {
   const isCombo = comboFilter(signals);
   const combo = usable.filter(isCombo);
 
-  const run = (set: Signal[], rule: ExitRule) => {
+  const run = (set: Signal[], rule: ExitRule, f: Friction) => {
     const out: { date: Date; r: number }[] = [];
     for (const s of set) {
-      const r = simulate(s.close, s.atr, s.forward, rule);
+      const e = resolveEntry(s, f);
+      if (!e) continue;
+      const r = simulate(e.entry, s.atr, e.forward, rule, f.costBps);
       if (r !== null) out.push({ date: s.date, r });
     }
     return out;
   };
 
-  head('ALL SIGNALS — every entry the live rule would have produced');
-  for (const rule of RULES) line(rule.name, run(usable, rule));
+  const IDEAL: Friction = { entry: 'close', costBps: 0, enforceChase: false };
+  const COST_BPS = arg('cost-bps', 50); // ~0.15% FX each way + spread
+  const REAL: Friction = { entry: 'nextOpen', costBps: COST_BPS, enforceChase: true };
+  const REAL_NOCOST: Friction = { entry: 'nextOpen', costBps: 0, enforceChase: true };
 
-  head(`COMBO ENTRIES ONLY (regime + momentum + not HIGH_RISK) — n=${combo.length}`);
-  for (const rule of RULES) line(rule.name, run(combo, rule));
+  // How many signals survive a realistic, bounded limit order?
+  const filled = combo.filter((s) => resolveEntry(s, REAL) !== null).length;
+  console.log(`Combo signals: ${combo.length}; fillable next-open within the no-chase ceiling: ${filled} (${((filled / combo.length) * 100).toFixed(0)}%)`);
+  console.log(`Round-trip cost modelled: ${COST_BPS} bps of entry price\n`);
 
-  // Out-of-sample check on the best-looking rules, to avoid reading noise.
+  head('ALL SIGNALS — idealised (signal-bar close, no costs)');
+  for (const rule of RULES) line(rule.name, run(usable, rule, IDEAL));
+
+  head('ALL SIGNALS — realistic (next-open fill, chase ceiling, costs)');
+  for (const rule of RULES) line(rule.name, run(usable, rule, REAL));
+
+  head('COMBO ENTRIES — realistic');
+  for (const rule of RULES) line(rule.name, run(combo, rule, REAL));
+
   const test = combo.filter((s) => s.date.getUTCFullYear() >= 2025);
-  head(`COMBO, TEST PERIOD ONLY (>=2025) — n=${test.length}`);
-  for (const rule of RULES) line(rule.name, run(test, rule));
+  head(`COMBO, TEST PERIOD (>=2025) — realistic — n=${test.length}`);
+  for (const rule of RULES) line(rule.name, run(test, rule, REAL));
+
+  head('COST SENSITIVITY — combo, next-open, rule E vs live rule A');
+  for (const bps of [0, 25, 50, 75, 100, 150]) {
+    const f: Friction = { entry: 'nextOpen', costBps: bps, enforceChase: true };
+    line(`  A live      @ ${String(bps).padStart(3)}bps`, run(combo, RULES[0], f));
+    line(`  E 3ATR/+2R  @ ${String(bps).padStart(3)}bps`, run(combo, RULES[4], f));
+  }
+
+  head('ENTRY-MECHANISM ISOLATION — combo, rule E');
+  line('ideal close, no cost', run(combo, RULES[4], IDEAL));
+  line('next-open, no cost', run(combo, RULES[4], REAL_NOCOST));
+  line(`next-open + ${COST_BPS}bps`, run(combo, RULES[4], REAL));
 
   console.log('\nR is per-trade expectancy in units of initial risk.');
   console.log('byDayR collapses each signal-day to one observation before averaging.');
