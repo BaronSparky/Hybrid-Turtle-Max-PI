@@ -282,7 +282,30 @@ async function main(): Promise<void> {
   report('mid (3-5%)', signals.filter((s) => s.atrPercent >= 3 && s.atrPercent < 5));
   report('volatile (>=5%)', signals.filter((s) => s.atrPercent >= 5));
 
+  // ── Combination, with an out-of-sample split ──
+  // The slices above amount to ~15 comparisons, so some will look good by
+  // chance. Combining the favourable ones and re-scoring on the SAME data is
+  // textbook overfitting. So the combination is defined on the early years and
+  // then scored on the later years, which it never informed.
+  const TRAIN_END = 2025; // train = years < 2025, test = 2025 onward
+  const train = signals.filter((s) => s.date.getUTCFullYear() < TRAIN_END);
+  const test = signals.filter((s) => s.date.getUTCFullYear() >= TRAIN_END);
+
+  const trainRunups = train.map((s) => s.runup20).sort((a, b) => a - b);
+  const runupCut = trainRunups.length ? trainRunups[Math.floor(trainRunups.length * 0.5)] : 0;
+
+  /** Tilts that looked favourable in-sample: bullish regime, stronger prior
+   *  momentum, and not the HIGH_RISK sleeve. Thresholds come from TRAIN only. */
+  const combo = (s: Signal) => s.spyAboveMa200 && s.runup20 >= runupCut && s.sleeve !== 'HIGH_RISK';
+
+  header(`COMBINATION — regime + runup>=${runupCut.toFixed(1)}% + not HIGH_RISK (cut from train only)`);
+  report('baseline  TRAIN (<2025)', train);
+  report('combo     TRAIN (<2025)', train.filter(combo));
+  report('baseline  TEST  (>=2025)', test);
+  report('combo     TEST  (>=2025)', test.filter(combo));
+
   console.log(`\nGate: positive byDay mean with byDay t > 2 over 200+ signals, not confined to one year.`);
+  console.log(`The TEST row is the one that counts — TRAIN informed the thresholds.`);
   await prisma.$disconnect();
 }
 
