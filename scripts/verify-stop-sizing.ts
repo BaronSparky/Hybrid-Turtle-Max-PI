@@ -26,6 +26,13 @@ const prisma = new PrismaClient();
 
 const FX_USD_GBP = 0.75;
 
+/** LSE tickers quote in pence, so the conversion is 0.01, not an FX rate.
+ *  Mirrors the isUk branch in cron/auto-trade.ts. Getting this wrong inflates
+ *  GBP position values 75x and makes every LSE name look cap-bound. */
+function fxFor(symbol: string): number {
+  return symbol.endsWith('.L') || /^[A-Z]{2,5}l$/.test(symbol) ? 0.01 : FX_USD_GBP;
+}
+
 function atrFrom(bars: { high: number; low: number; close: number }[]): number {
   // Matches market-data.calculateATR: simple mean of 14 true ranges, newest-first.
   const trs: number[] = [];
@@ -73,7 +80,7 @@ async function main(): Promise<void> {
 
     const size = (mult: number) => calculatePositionSize({
       equity, riskProfile: profile, entryPrice: price, stopPrice: price - mult * atr,
-      sleeve: 'CORE' as Sleeve, fxToGbp: FX_USD_GBP, allowFractional: true,
+      sleeve: 'CORE' as Sleeve, fxToGbp: fxFor(inst.symbol), allowFractional: true,
     });
 
     rows.push({ symbol: inst.symbol, price, atrPct, old: size(1.5), neu: size(3.0) });
