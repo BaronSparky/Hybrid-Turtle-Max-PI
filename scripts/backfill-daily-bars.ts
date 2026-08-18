@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
-import { refreshUniverseDailyBars } from '../packages/data/src';
+import { refreshUniverseDailyBars, fetchHistoricalBars, upsertDailyBars } from '../packages/data/src';
 import type { HistoricalRange } from '../packages/data/src/types';
 
 const prisma = new PrismaClient();
@@ -31,6 +31,13 @@ const prisma = new PrismaClient();
 
 const APPLY = process.argv.includes('--apply');
 const FORCE = process.argv.includes('--force');
+/**
+ * Also backfill instruments marked `isActive: false` — deactivated/delisted
+ * stocks seeded by `seed-instruments-from-stocks.ts --include-inactive`. Their
+ * history is needed to avoid survivorship bias in backtests, but they stay out
+ * of the nightly refresh universe, so fetching them is an explicit opt-in.
+ */
+const INCLUDE_INACTIVE = process.argv.includes('--include-inactive');
 
 function arg(name: string, fallback: number): number {
   const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
@@ -63,12 +70,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function main(): Promise<void> {
   console.log(
     `mode=${APPLY ? 'APPLY' : 'DRY-RUN'} range=${RANGE} batch=${BATCH} sleep=${SLEEP_MS}ms ` +
-    `min-bars=${MIN_BARS} max-age-days=${MAX_AGE_DAYS}${FORCE ? ' FORCE' : ''}\n`,
+    `min-bars=${MIN_BARS} max-age-days=${MAX_AGE_DAYS}` +
+    `${INCLUDE_INACTIVE ? ' +inactive' : ''}${FORCE ? ' FORCE' : ''}\n`,
   );
 
   const instruments = await prisma.instrument.findMany({
-    where: { isActive: true },
-    select: { id: true, symbol: true, _count: { select: { dailyBars: true } } },
+    where: INCLUDE_INACTIVE ? {} : { isActive: true },
+    select: { id: true, symbol: true, isActive: true, _count: { select: { dailyBars: true } } },
     orderBy: { symbol: 'asc' },
   });
 
@@ -86,16 +94,20 @@ async function main(): Promise<void> {
     return !d || d < cutoff;
   };
 
+  // Staleness only applies to instruments still in the live universe. A
+  // delisted stock's newest bar is old by definition, so applying the recency
+  // rule to it would refetch frozen history on every single run.
   const needed = FORCE
     ? instruments
-    : instruments.filter((i) => i._count.dailyBars < MIN_BARS || isStale(i.id));
+    : instruments.filter((i) => i._count.dailyBars < MIN_BARS || (i.isActive && isStale(i.id)));
   const target = needed.slice(0, LIMIT).map((i) => i.symbol);
 
   const barsBefore = await prisma.dailyBar.count();
-  const staleCount = instruments.filter((i) => i._count.dailyBars >= MIN_BARS && isStale(i.id)).length;
-  console.log(`Active instruments : ${instruments.length}`);
+  const staleCount = instruments.filter((i) => i.isActive && i._count.dailyBars >= MIN_BARS && isStale(i.id)).length;
+  const inactiveTargets = needed.filter((i) => !i.isActive).length;
+  console.log(`Instruments        : ${instruments.length}${INCLUDE_INACTIVE ? ` (${instruments.filter((i) => !i.isActive).length} inactive)` : ''}`);
   console.log(`Already backfilled : ${instruments.length - needed.length}`);
-  console.log(`Needing bars       : ${needed.length}${staleCount > 0 ? ` (${staleCount} stale despite bar count)` : ''}`);
+  console.log(`Needing bars       : ${needed.length}${staleCount > 0 ? ` (${staleCount} stale despite bar count)` : ''}${inactiveTargets > 0 ? `, ${inactiveTargets} inactive` : ''}`);
   console.log(`This run           : ${target.length}`);
   console.log(`DailyBar rows now  : ${barsBefore.toLocaleString()}\n`);
 
@@ -116,6 +128,30 @@ async function main(): Promise<void> {
   const started = Date.now();
   let ok = 0, failed = 0;
   const failures: string[] = [];
+  const inactiveSet = new Set(needed.filter((i) => !i.isActive).map((i) => i.symbol));
+
+  /**
+   * Inactive instruments cannot go through refreshUniverseDailyBars: its
+   * getActiveUniverseSymbols() hard-filters `isActive: true`, so passing a
+   * delisted symbol would silently resolve to an empty universe and fetch
+   * nothing. Drive the exported primitives directly for those instead of
+   * loosening a filter the nightly job depends on.
+   */
+  async function backfillInactive(symbols: string[]): Promise<{ ok: number; failed: number }> {
+    let good = 0, bad = 0;
+    for (const symbol of symbols) {
+      try {
+        const meta = await fetchHistoricalBars(symbol, RANGE, '1d');
+        if (meta.bars.length === 0) throw new Error('no bars returned (likely fully delisted)');
+        await upsertDailyBars(symbol, meta.bars, meta);
+        good++;
+      } catch (err) {
+        bad++;
+        failures.push(`${symbol}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return { ok: good, failed: bad };
+  }
 
   for (let i = 0; i < target.length; i += BATCH) {
     const batch = target.slice(i, i + BATCH);
@@ -124,17 +160,31 @@ async function main(): Promise<void> {
     process.stdout.write(`[batch ${n}/${total}] ${batch.length} symbols... `);
 
     try {
-      const res = await refreshUniverseDailyBars({ symbols: batch, range: RANGE, force: true });
-      ok += res.succeededSymbols;
-      failed += res.failedSymbols;
-      for (const r of res.results) {
-        if (r.status === 'FAILED') failures.push(`${r.symbol}: ${r.errorMessage ?? 'unknown'}`);
+      const activeBatch = batch.filter((s) => !inactiveSet.has(s));
+      const inactiveBatch = batch.filter((s) => inactiveSet.has(s));
+      let batchOk = 0, batchFail = 0;
+
+      if (activeBatch.length > 0) {
+        const res = await refreshUniverseDailyBars({ symbols: activeBatch, range: RANGE, force: true });
+        batchOk += res.succeededSymbols;
+        batchFail += res.failedSymbols;
+        for (const r of res.results) {
+          if (r.status === 'FAILED') failures.push(`${r.symbol}: ${r.errorMessage ?? 'unknown'}`);
+        }
       }
+      if (inactiveBatch.length > 0) {
+        const res = await backfillInactive(inactiveBatch);
+        batchOk += res.ok;
+        batchFail += res.failed;
+      }
+
+      ok += batchOk;
+      failed += batchFail;
       const elapsed = (Date.now() - started) / 1000;
       const done = i + batch.length;
       const eta = done > 0 ? (elapsed / done) * (target.length - done) : 0;
       console.log(
-        `ok=${res.succeededSymbols} fail=${res.failedSymbols} ` +
+        `ok=${batchOk} fail=${batchFail} ` +
         `(${elapsed.toFixed(0)}s elapsed, ~${(eta / 60).toFixed(1)}min left)`,
       );
     } catch (err) {

@@ -38,6 +38,22 @@ const prisma = new PrismaClient();
  */
 
 const APPLY = process.argv.includes('--apply');
+/**
+ * Also seed stocks that have been deactivated (delisted, or dropped as
+ * untradable). They are seeded with `isActive: false` so they never join the
+ * nightly refresh universe — their history is frozen and refetching them daily
+ * would only generate recurring failures — but `backfill-daily-bars.ts
+ * --include-inactive` can still fetch their history once.
+ *
+ * WHY THIS MATTERS: 270 of 1,361 stocks are deactivated, and they did not leave
+ * at random. `clean-delisted-tickers.ts` deactivates tickers whose Yahoo fetch
+ * fails, so the excluded set is disproportionately delisted small caps. A
+ * breakout signal backtested only on today's survivors would never see the
+ * names that spiked and then died — precisely that signal's worst outcomes —
+ * and would come back biased optimistic with no way to detect it from inside
+ * the result.
+ */
+const INCLUDE_INACTIVE = process.argv.includes('--include-inactive');
 
 /** Benchmarks that must always exist for excess-return measurement. */
 const REQUIRED_BENCHMARKS = ['SPY'];
@@ -47,17 +63,18 @@ function assetTypeFor(sleeve: string): AssetType {
 }
 
 async function main(): Promise<void> {
-  console.log(`mode=${APPLY ? 'APPLY' : 'DRY-RUN'}\n`);
+  console.log(`mode=${APPLY ? 'APPLY' : 'DRY-RUN'}${INCLUDE_INACTIVE ? ' +inactive' : ''}\n`);
 
   const stocks = await prisma.stock.findMany({
-    where: { active: true },
-    select: { ticker: true, name: true, sleeve: true, currency: true, yahooTicker: true },
+    where: INCLUDE_INACTIVE ? {} : { active: true },
+    select: { ticker: true, name: true, sleeve: true, currency: true, yahooTicker: true, active: true },
     orderBy: { ticker: 'asc' },
   });
-  console.log(`Active stocks: ${stocks.length}`);
+  const activeCount = stocks.filter((s) => s.active).length;
+  console.log(`Stocks: ${stocks.length} (${activeCount} active, ${stocks.length - activeCount} inactive)`);
 
   // Resolve every stock to its Yahoo symbol, collecting collisions and rejects.
-  const bySymbol = new Map<string, { tickers: string[]; name: string; sleeve: string; currency: string | null }>();
+  const bySymbol = new Map<string, { tickers: string[]; name: string; sleeve: string; currency: string | null; active: boolean }>();
   const invalid: { ticker: string; resolved: string }[] = [];
 
   for (const s of stocks) {
@@ -69,8 +86,10 @@ async function main(): Promise<void> {
     const existing = bySymbol.get(symbol);
     if (existing) {
       existing.tickers.push(s.ticker);
+      // An active listing always wins over a deactivated one sharing the symbol.
+      existing.active = existing.active || s.active;
     } else {
-      bySymbol.set(symbol, { tickers: [s.ticker], name: s.name, sleeve: s.sleeve, currency: s.currency });
+      bySymbol.set(symbol, { tickers: [s.ticker], name: s.name, sleeve: s.sleeve, currency: s.currency, active: s.active });
     }
   }
 
@@ -91,9 +110,11 @@ async function main(): Promise<void> {
   const existingRows = await prisma.instrument.findMany({ select: { symbol: true } });
   const existing = new Set(existingRows.map((r) => r.symbol));
   const toCreate = [...bySymbol.keys()].filter((s) => !existing.has(s));
+  const newInactive = toCreate.filter((s) => !bySymbol.get(s)!.active).length;
   const missingBenchmarks = REQUIRED_BENCHMARKS.filter((b) => !existing.has(b) && !bySymbol.has(b));
 
-  console.log(`\nInstrument rows: ${existing.size} existing, ${toCreate.length} to create`);
+  console.log(`\nInstrument rows: ${existing.size} existing, ${toCreate.length} to create` +
+    (newInactive > 0 ? ` (${newInactive} inactive — history only, excluded from nightly refresh)` : ''));
   if (missingBenchmarks.length > 0) console.log(`Benchmarks to add: ${missingBenchmarks.join(', ')}`);
 
   if (!APPLY) {
@@ -107,8 +128,9 @@ async function main(): Promise<void> {
   for (const [symbol, meta] of bySymbol) {
     await prisma.instrument.upsert({
       where: { symbol },
-      // Never clobber metadata already enriched from a real Yahoo fetch.
-      update: { isActive: true },
+      // Never clobber metadata already enriched from a real Yahoo fetch, and
+      // never demote an instrument that is already in the live universe.
+      update: meta.active ? { isActive: true } : {},
       create: {
         symbol,
         name: meta.name || symbol,
@@ -116,9 +138,11 @@ async function main(): Promise<void> {
         exchange: 'UNKNOWN',
         currency: (meta.currency || 'USD').toUpperCase(),
         dataSource: 'YAHOO',
-        isActive: true,
+        isActive: meta.active,
         isPriceDataStale: true,
-        staleReason: 'Seeded from Stock universe; no bars fetched yet',
+        staleReason: meta.active
+          ? 'Seeded from Stock universe; no bars fetched yet'
+          : 'Deactivated stock seeded for backtest history only; excluded from nightly refresh',
       },
     });
     if (!existing.has(symbol)) created++;
