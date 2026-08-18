@@ -1,0 +1,149 @@
+import 'dotenv/config';
+import { PrismaClient } from '@prisma/client';
+import { refreshUniverseDailyBars } from '../packages/data/src';
+import type { HistoricalRange } from '../packages/data/src/types';
+
+const prisma = new PrismaClient();
+
+/**
+ * Backfill `DailyBar` history for the seeded `Instrument` universe.
+ *
+ * WHY THIS EXISTS
+ * `refresh-universe-daily-bars.ts` refreshes the whole universe in one shot,
+ * which is fine for a nightly delta but not for a first backfill of ~1,100
+ * symbols × several years on a Raspberry Pi. `upsertDailyBars()` writes each
+ * symbol's bars in a single Prisma transaction, so a large run holds the SQLite
+ * write lock for long stretches and competes with the live service and cron
+ * jobs. This wrapper adds batching, throttling and resume so the backfill can
+ * be done incrementally and safely, and re-run until complete.
+ *
+ * Resume: symbols that already have at least --min-bars rows are skipped unless
+ * --force is passed, so re-running only fetches what is still missing.
+ *
+ * Dry-run by default; pass --apply to fetch and write.
+ *
+ * Usage:
+ *   npx tsx scripts/backfill-daily-bars.ts                          # plan only
+ *   npx tsx scripts/backfill-daily-bars.ts --apply --limit=25       # pilot
+ *   npx tsx scripts/backfill-daily-bars.ts --apply                  # full run
+ *   npx tsx scripts/backfill-daily-bars.ts --apply --range=2y --batch=20
+ */
+
+const APPLY = process.argv.includes('--apply');
+const FORCE = process.argv.includes('--force');
+
+function arg(name: string, fallback: number): number {
+  const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
+  if (!hit) return fallback;
+  const n = Number(hit.split('=')[1]);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+function argStr(name: string, fallback: string): string {
+  const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
+  return hit ? hit.split('=')[1] : fallback;
+}
+
+const RANGE = argStr('range', '5y') as HistoricalRange;
+const BATCH = arg('batch', 25);
+const LIMIT = arg('limit', Number.MAX_SAFE_INTEGER);
+const SLEEP_MS = arg('sleep', 1500);
+/** Below this many stored bars a symbol is treated as not yet backfilled. */
+const MIN_BARS = arg('min-bars', 200);
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function main(): Promise<void> {
+  console.log(
+    `mode=${APPLY ? 'APPLY' : 'DRY-RUN'} range=${RANGE} batch=${BATCH} sleep=${SLEEP_MS}ms ` +
+    `min-bars=${MIN_BARS}${FORCE ? ' FORCE' : ''}\n`,
+  );
+
+  const instruments = await prisma.instrument.findMany({
+    where: { isActive: true },
+    select: { symbol: true, _count: { select: { dailyBars: true } } },
+    orderBy: { symbol: 'asc' },
+  });
+
+  const needed = FORCE
+    ? instruments
+    : instruments.filter((i) => i._count.dailyBars < MIN_BARS);
+  const target = needed.slice(0, LIMIT).map((i) => i.symbol);
+
+  const barsBefore = await prisma.dailyBar.count();
+  console.log(`Active instruments : ${instruments.length}`);
+  console.log(`Already backfilled : ${instruments.length - needed.length}`);
+  console.log(`Needing bars       : ${needed.length}`);
+  console.log(`This run           : ${target.length}`);
+  console.log(`DailyBar rows now  : ${barsBefore.toLocaleString()}\n`);
+
+  if (target.length === 0) {
+    console.log('Nothing to do — universe is backfilled.');
+    await prisma.$disconnect();
+    return;
+  }
+
+  if (!APPLY) {
+    console.log(`First 15: ${target.slice(0, 15).join(', ')}`);
+    console.log(`\nDry-run only. Re-run with --apply to fetch and write.`);
+    console.log(`Tip: start with --apply --limit=25 to measure timing and growth.`);
+    await prisma.$disconnect();
+    return;
+  }
+
+  const started = Date.now();
+  let ok = 0, failed = 0;
+  const failures: string[] = [];
+
+  for (let i = 0; i < target.length; i += BATCH) {
+    const batch = target.slice(i, i + BATCH);
+    const n = Math.floor(i / BATCH) + 1;
+    const total = Math.ceil(target.length / BATCH);
+    process.stdout.write(`[batch ${n}/${total}] ${batch.length} symbols... `);
+
+    try {
+      const res = await refreshUniverseDailyBars({ symbols: batch, range: RANGE, force: true });
+      ok += res.succeededSymbols;
+      failed += res.failedSymbols;
+      for (const r of res.results) {
+        if (r.status === 'FAILED') failures.push(`${r.symbol}: ${r.errorMessage ?? 'unknown'}`);
+      }
+      const elapsed = (Date.now() - started) / 1000;
+      const done = i + batch.length;
+      const eta = done > 0 ? (elapsed / done) * (target.length - done) : 0;
+      console.log(
+        `ok=${res.succeededSymbols} fail=${res.failedSymbols} ` +
+        `(${elapsed.toFixed(0)}s elapsed, ~${(eta / 60).toFixed(1)}min left)`,
+      );
+    } catch (err) {
+      failed += batch.length;
+      const msg = err instanceof Error ? err.message : String(err);
+      failures.push(`batch ${n}: ${msg}`);
+      console.log(`BATCH FAILED: ${msg}`);
+    }
+
+    if (i + BATCH < target.length) await sleep(SLEEP_MS);
+  }
+
+  const barsAfter = await prisma.dailyBar.count();
+  const mins = (Date.now() - started) / 60000;
+  console.log(`\n── Summary ──`);
+  console.log(`Succeeded  : ${ok}`);
+  console.log(`Failed     : ${failed}`);
+  console.log(`Bars added : ${(barsAfter - barsBefore).toLocaleString()} (total ${barsAfter.toLocaleString()})`);
+  console.log(`Elapsed    : ${mins.toFixed(1)} min`);
+
+  if (failures.length > 0) {
+    console.log(`\nFailures (first 25):`);
+    for (const f of failures.slice(0, 25)) console.log(`  ${f}`);
+    if (failures.length > 25) console.log(`  ...and ${failures.length - 25} more`);
+    console.log(`\nFailed symbols stay marked stale; re-run this script to retry them.`);
+  }
+
+  await prisma.$disconnect();
+}
+
+main().catch(async (err) => {
+  console.error('Error:', err instanceof Error ? err.message : err);
+  await prisma.$disconnect();
+  process.exit(1);
+});

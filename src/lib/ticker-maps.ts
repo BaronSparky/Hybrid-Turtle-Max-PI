@@ -108,6 +108,29 @@ export function toYahooTicker(ticker: string, yahooTickerOverride?: string | nul
 }
 
 /**
+ * Structural check for Yahoo Finance symbols. Lives here rather than in
+ * health-check.ts so CLI scripts can use it: health-check.ts transitively
+ * imports market-data.ts, which starts a network pre-cache on import.
+ *
+ * Accepts:
+ *   - Bare alphanumeric (1–6 chars): AAPL, MSFT, BRK
+ *   - Bare with hyphen segment: BRK-B, NOVO-B
+ *   - Exchange-suffixed: AZN.L, SAP.DE, MC.PA, etc.
+ *
+ * Rejects: empty, whitespace, lowercase-only, embedded `_EQ`, etc.
+ */
+export function looksLikeValidYahooTicker(value: string): boolean {
+  if (!value) return false;
+  // Reject T212-style identifiers (the most common copy-paste mistake).
+  if (/_EQ$/.test(value)) return false;
+  // Strip a trailing `.SUFFIX` if it matches a known Yahoo exchange.
+  const known = /\.(L|DE|PA|MI|MC|AS|CO|ST|HE|SW|AX|TO|V|HK|T|KS|TW|SA|SI|MX|JK|BO|NS)$/;
+  const base = value.replace(known, '');
+  // Bare base must be 1–6 chars of [A-Z0-9-].
+  return /^[A-Z0-9]([A-Z0-9-]{0,5})$/.test(base);
+}
+
+/**
  * Convert a database/T212 ticker to its EODHD symbol.
  * Priority: explicit map → T212 'l' suffix rule → Yahoo suffix conversion → default .US.
  */

@@ -14,6 +14,7 @@ import type { HealthStatus, HealthCheckResult, RiskProfileType } from '@/types';
 import { HEALTH_CHECK_ITEMS, RISK_PROFILES, SLEEVE_CAPS, CLUSTER_CAP, SECTOR_CAP, getProfileCaps } from '@/types';
 import { getBatchPrices, normalizeBatchPricesToGBP } from '@/lib/market-data';
 import { looksLikeValidT212Ticker } from '@/lib/t212-ticker-validator';
+import { looksLikeValidYahooTicker } from '@/lib/ticker-maps';
 import prisma from './prisma';
 
 /** Shape of a position as loaded by the health-check Prisma query. */
@@ -378,26 +379,11 @@ export function tallyInvalidYahooTickerRows(
 }
 
 /**
- * Structural check for Yahoo Finance symbols. Mirrors the suffix list
- * used by `src/lib/ticker-maps.ts:toYahooTicker` and `prisma/seed.ts:findRegion`.
- *
- * Accepts:
- *   - Bare alphanumeric (1–6 chars): AAPL, MSFT, BRK
- *   - Bare with hyphen segment: BRK-B, NOVO-B
- *   - Exchange-suffixed: AZN.L, SAP.DE, MC.PA, etc.
- *
- * Rejects: empty, whitespace, lowercase-only, embedded `_EQ`, etc.
+ * Structural check for Yahoo Finance symbols lives in `ticker-maps.ts` (the
+ * canonical, CLI-safe home for ticker logic) so scripts can reuse it without
+ * pulling in market-data.ts. Re-exported here for existing callers.
  */
-function looksLikeValidYahooTicker(value: string): boolean {
-  if (!value) return false;
-  // Reject T212-style identifiers (the most common copy-paste mistake).
-  if (/_EQ$/.test(value)) return false;
-  // Strip a trailing `.SUFFIX` if it matches a known Yahoo exchange.
-  const known = /\.(L|DE|PA|MI|MC|AS|CO|ST|HE|SW|AX|TO|V|HK|T|KS|TW|SA|SI|MX|JK|BO|NS)$/;
-  const base = value.replace(known, '');
-  // Bare base must be 1–6 chars of [A-Z0-9-].
-  return /^[A-Z0-9]([A-Z0-9-]{0,5})$/.test(base);
-}
+export { looksLikeValidYahooTicker };
 
 /**
  * A4 — Open Position Uniqueness.
