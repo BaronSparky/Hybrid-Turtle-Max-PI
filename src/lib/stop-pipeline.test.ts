@@ -92,10 +92,10 @@ describe('stop recommendation pipeline E2E', () => {
 
     it('LOCK_1R_TRAIL uses ATR_TRAILING_MULTIPLIER constant', () => {
       // lockFloor = 100 + 10 = 110
-      // trailing = 150 - 1.5 * 5 = 142.5
-      // max(110, 142.5) = 142.5
+      // trailing = 150 - 3.0 * 5 = 135
+      // max(110, 135) = 135
       const stop = calculateProtectionStop(100, 10, 'LOCK_1R_TRAIL', 150, 5);
-      expect(stop).toBe(142.5);
+      expect(stop).toBe(135);
     });
   });
 
@@ -149,10 +149,10 @@ describe('stop recommendation pipeline E2E', () => {
       expect(stop_1_5x).toBe(142.5);
     });
 
-    it('calculateProtectionStop for LOCK_1R_TRAIL uses 1.5x multiplier', () => {
-      // Trailing: 150 - 1.5 * 5 = 142.5, Lock floor: 110
+    it('calculateProtectionStop for LOCK_1R_TRAIL uses 3.0x multiplier', () => {
+      // Trailing: 150 - 3.0 * 5 = 135, Lock floor: 110
       const stop = calculateProtectionStop(100, 10, 'LOCK_1R_TRAIL', 150, 5);
-      expect(stop).toBe(142.5); // Not 140 (which would be 2.0x)
+      expect(stop).toBe(135); // Widened from 1.5x so fixed costs consume less of R
     });
 
     it('tighter stop means more profit locked on winners', () => {

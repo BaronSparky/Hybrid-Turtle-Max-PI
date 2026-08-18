@@ -13,7 +13,7 @@
 // if (newStop < currentStop) throw Error
 
 import type { ProtectionLevel } from '@/types';
-import { ATR_TRAILING_MULTIPLIER } from '@/types';
+import { ATR_TRAILING_MULTIPLIER, TRAIL_ACTIVATION_R } from '@/types';
 import { PROTECTION_LEVELS } from '@/types';
 import prisma from './prisma';
 import { getDailyPrices, calculateATR } from './market-data';
@@ -284,7 +284,8 @@ export async function generateStopRecommendations(
 // Trailing ATR Stop — Dynamic stop that ratchets up with price
 // ============================================================
 // Uses ATR_TRAILING_MULTIPLIER × ATR(14) below the highest close since entry
-// (currently 1.5×; defined in @/types). The stop only ever moves UP (monotonic
+// (currently 3.0×; defined in @/types), and only once the position has earned
+// TRAIL_ACTIVATION_R. The stop only ever moves UP (monotonic
 // enforcement). This matches the external Python system's trailing stop logic.
 // ============================================================
 
@@ -297,7 +298,15 @@ export async function calculateTrailingATRStop(
   entryPrice: number,
   entryDate: Date,
   currentStop: number,
-  atrMultiplier: number = ATR_TRAILING_MULTIPLIER
+  atrMultiplier: number = ATR_TRAILING_MULTIPLIER,
+  /**
+   * Initial risk per share (entry − initial stop). When supplied, the trail is
+   * held back until the position has closed at least TRAIL_ACTIVATION_R above
+   * entry. Omitting it preserves the previous ungated behaviour, so existing
+   * callers and tests are unaffected.
+   */
+  initialRisk?: number,
+  activationR: number = TRAIL_ACTIVATION_R
 ): Promise<{
   trailingStop: number;
   highestClose: number;
@@ -381,6 +390,15 @@ export async function calculateTrailingATRStop(
       // Track highest close since entry
       if (bar.close > highestClose) {
         highestClose = bar.close;
+      }
+
+      // Profit gate: hold the trail back until the position has actually earned
+      // something. Ratcheting from day one converted small winners into small
+      // losers — the trade would run up ~1 ATR, pull back, and be stopped out
+      // above the initial stop but below entry. Once the gate is cleared it
+      // stays cleared, because highestClose is monotonic.
+      if (initialRisk !== undefined && initialRisk > 0) {
+        if ((highestClose - entryPrice) / initialRisk < activationR) continue;
       }
 
       // Trailing stop = highestClose - (multiplier × ATR)
@@ -501,7 +519,11 @@ export async function generateTrailingStopRecommendations(
       position.stock.ticker,
       position.entryPrice,
       position.entryDate,
-      position.currentStop
+      position.currentStop,
+      ATR_TRAILING_MULTIPLIER,
+      // Arms the +2R activation gate. Positions that have not yet earned 2R
+      // keep their existing stop rather than having it ratcheted into the noise.
+      position.initialRisk,
     );
 
     const isUK = position.stock.ticker.endsWith('.L') || /^[A-Z]{2,5}l$/.test(position.stock.ticker);
