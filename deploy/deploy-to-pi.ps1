@@ -124,7 +124,9 @@ if ($Deps -or $localHash -ne $remoteHash) {
 # instrumentation would have logged a warning and dropped every value.
 Write-Step "Checking Prisma schema"
 $localSchemaHash = (Get-FileHash prisma/schema.prisma -Algorithm SHA256).Hash.ToLower()
-$remoteSchemaHash = ([string](ssh $PiHost "cat $RemoteDir/.deploy-schema-hash 2>/dev/null")).Trim()
+# "$(...)" is null-safe; [string]$null inside a subexpression stays null and
+# would throw on .Trim() the first time this file does not exist on the host.
+$remoteSchemaHash = "$(ssh $PiHost "cat $RemoteDir/.deploy-schema-hash 2>/dev/null")".Trim()
 if ($localSchemaHash -ne $remoteSchemaHash) {
   Write-Host "Schema changed — regenerating Prisma client on the Pi..."
   ssh $PiHost "cd $RemoteDir && npx prisma generate && echo $localSchemaHash > .deploy-schema-hash"
