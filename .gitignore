@@ -77,3 +77,8 @@ ticker-audit.log
 
 # HVE-Core AI workflow artifacts (local only)
 .copilot-tracking/
+
+# Python virtualenvs and bytecode (services/model-service)
+.venv/
+__pycache__/
+*.py[cod]
