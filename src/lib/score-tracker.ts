@@ -117,21 +117,23 @@ export async function backfillScoreOutcomes(): Promise<number> {
   const closedTrades = await prisma.tradeLog.findMany({
     where: {
       finalRMultiple: { not: null },
-      decision: { in: ['EXECUTED', 'BUY'] },
+      decision: { in: ['TAKEN', 'EXECUTED', 'BUY'] },
     },
     select: {
       id: true,
       ticker: true,
-      tradeDate: true,
       finalRMultiple: true,
+      position: { select: { entryDate: true } },
     },
   });
 
   let updated = 0;
   for (const trade of closedTrades) {
-    const startDate = new Date(trade.tradeDate);
+    if (!trade.position) continue;
+
+    const startDate = new Date(trade.position.entryDate);
     startDate.setDate(startDate.getDate() - 2);
-    const endDate = new Date(trade.tradeDate);
+    const endDate = new Date(trade.position.entryDate);
     endDate.setDate(endDate.getDate() + 2);
 
     try {

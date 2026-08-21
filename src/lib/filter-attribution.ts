@@ -128,22 +128,24 @@ export async function backfillFilterOutcomes(): Promise<number> {
   const closedTrades = await prisma.tradeLog.findMany({
     where: {
       finalRMultiple: { not: null },
-      decision: { in: ['EXECUTED', 'BUY'] },
+      decision: { in: ['TAKEN', 'EXECUTED', 'BUY'] },
     },
     select: {
       id: true,
       ticker: true,
-      tradeDate: true,
       finalRMultiple: true,
+      position: { select: { entryDate: true } },
     },
   });
 
   let updated = 0;
   for (const trade of closedTrades) {
-    // Match attribution by ticker + scan date within ±2 days of trade date
-    const startDate = new Date(trade.tradeDate);
+    if (!trade.position) continue;
+
+    // Match attribution by ticker + scan date within ±2 days of position entry.
+    const startDate = new Date(trade.position.entryDate);
     startDate.setDate(startDate.getDate() - 2);
-    const endDate = new Date(trade.tradeDate);
+    const endDate = new Date(trade.position.entryDate);
     endDate.setDate(endDate.getDate() + 2);
 
     try {

@@ -1,6 +1,15 @@
-import { describe, expect, it } from 'vitest';
-import { extractScoreBreakdown } from './score-tracker';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { backfillScoreOutcomes, extractScoreBreakdown } from './score-tracker';
 import type { ScoredTicker } from './dual-score';
+
+const { prismaMock } = vi.hoisted(() => ({
+  prismaMock: {
+    tradeLog: { findMany: vi.fn() },
+    scoreBreakdown: { updateMany: vi.fn() },
+  },
+}));
+
+vi.mock('./prisma', () => ({ default: prismaMock }));
 
 function makeScoredTicker(overrides?: Partial<ScoredTicker>): ScoredTicker {
   return {
@@ -58,6 +67,10 @@ function makeScoredTicker(overrides?: Partial<ScoredTicker>): ScoredTicker {
 }
 
 describe('score-tracker', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
   describe('extractScoreBreakdown', () => {
     it('extracts all BQS components', () => {
       const scored = makeScoredTicker();
@@ -119,6 +132,41 @@ describe('score-tracker', () => {
       const scored = makeScoredTicker({ ActionNote: 'Auto-No (fragile)' });
       const result = extractScoreBreakdown(scored, 'snap_004', 'BEARISH');
       expect(result.actionNote).toBe('Auto-No (fragile)');
+    });
+  });
+
+  describe('backfillScoreOutcomes', () => {
+    it('backfills outcomes for canonical and legacy executed decisions', async () => {
+      const entryDate = new Date('2026-06-10T12:00:00Z');
+      prismaMock.tradeLog.findMany.mockResolvedValue([
+        {
+          id: 'trade-1',
+          ticker: 'TEST',
+          finalRMultiple: -0.75,
+          position: { entryDate },
+        },
+      ]);
+      prismaMock.scoreBreakdown.updateMany.mockResolvedValue({ count: 3 });
+
+      await expect(backfillScoreOutcomes()).resolves.toBe(3);
+
+      expect(prismaMock.tradeLog.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: {
+          finalRMultiple: { not: null },
+          decision: { in: ['TAKEN', 'EXECUTED', 'BUY'] },
+        },
+      }));
+      expect(prismaMock.scoreBreakdown.updateMany).toHaveBeenCalledWith({
+        where: {
+          ticker: 'TEST',
+          scoredAt: {
+            gte: new Date('2026-06-08T12:00:00Z'),
+            lte: new Date('2026-06-12T12:00:00Z'),
+          },
+          tradeLogId: null,
+        },
+        data: { tradeLogId: 'trade-1', outcomeR: -0.75 },
+      });
     });
   });
 });
