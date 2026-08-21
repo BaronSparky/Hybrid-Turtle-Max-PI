@@ -902,6 +902,7 @@ async function sendTradeNotification(result: TradeResult, session: string): Prom
 }
 
 async function sendSessionSummary(
+  userId: string,
   session: Session,
   scanResults: { regime: string; readyCount: number; totalScanned: number },
   eligible: Array<{ ticker: string; rankScore: number; distancePercent: number; shares?: number; reason?: string }>,
@@ -956,14 +957,14 @@ async function sendSessionSummary(
   }
 
   // Portfolio status
-  const openCount = await prisma.position.count({ where: { userId: 'default-user', status: 'OPEN' } });
+  const openCount = await prisma.position.count({ where: { userId, status: 'OPEN' } });
   lines.push('', `Open positions: ${openCount}`);
 
   // Weekly earnings calendar (scan session only)
   if (session === 'scan') {
     try {
       const openPositions = await prisma.position.findMany({
-        where: { userId: 'default-user', status: 'OPEN' },
+        where: { userId, status: 'OPEN' },
         select: { stock: { select: { ticker: true } } },
       });
       const holdingTickers = openPositions.map(p => p.stock.ticker);
@@ -1109,6 +1110,9 @@ async function runAutoTrade(session: Session) {
       { text: '🚫 Auto-Trade: No T212 account connected. Configure in Settings.' },
       BK3(AC3.AUTO_TRADE_BLOCKED, `no-t212:${session}`)
     );
+    await prisma.heartbeat.create({
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: 'no-t212-account' }) },
+    });
     await prisma.$disconnect();
     return;
   }
@@ -1118,6 +1122,9 @@ async function runAutoTrade(session: Session) {
 
   if (equity <= 0) {
     console.log('  ✗ Account equity is 0 — exiting.');
+    await prisma.heartbeat.create({
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: 'zero-equity', equity }) },
+    });
     await prisma.$disconnect();
     return;
   }
@@ -1144,7 +1151,7 @@ async function runAutoTrade(session: Session) {
   // ── Gate 4: Regime check (scan-only sessions skip this) ──
   if (session !== 'scan' && scanResult.regime !== 'BULLISH') {
     console.log(`  ✗ Regime is ${scanResult.regime} — no new entries allowed.`);
-    await sendSessionSummary(session, { regime: scanResult.regime, readyCount: scanResult.readyCount, totalScanned: scanResult.totalScanned }, [], [], [{ ticker: '*', reason: `Regime: ${scanResult.regime}` }]);
+    await sendSessionSummary(userId, session, { regime: scanResult.regime, readyCount: scanResult.readyCount, totalScanned: scanResult.totalScanned }, [], [], [{ ticker: '*', reason: `Regime: ${scanResult.regime}` }]);
     await prisma.heartbeat.create({
       data: { kind: 'AUTO_TRADE', status: 'OK', details: JSON.stringify({ type: 'auto-trade', session, reason: `regime-${scanResult.regime}`, scanned: scanResult.totalScanned }) },
     });
@@ -1161,7 +1168,10 @@ async function runAutoTrade(session: Session) {
   const healthGate = evaluateHealthGate(latestHealth, Date.now());
   if (session !== 'scan' && healthGate.block) {
     console.log(`  ✗ ${healthGate.reason} — no new entries.`);
-    await sendSessionSummary(session, { regime: scanResult.regime, readyCount: scanResult.readyCount, totalScanned: scanResult.totalScanned }, [], [], [{ ticker: '*', reason: healthGate.reason }]);
+    await sendSessionSummary(userId, session, { regime: scanResult.regime, readyCount: scanResult.readyCount, totalScanned: scanResult.totalScanned }, [], [], [{ ticker: '*', reason: healthGate.reason }]);
+    await prisma.heartbeat.create({
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: 'health-gate', message: healthGate.reason, scanned: scanResult.totalScanned }) },
+    });
     await prisma.$disconnect();
     return;
   }
@@ -1174,6 +1184,10 @@ async function runAutoTrade(session: Session) {
     include: { stock: true },
   });
   const openTickers = new Set(existingPositions.map(p => p.stock.ticker));
+  const profile = RISK_PROFILES[riskProfile];
+  const openPositionsExHedge = existingPositions.filter(p => p.stock.sleeve !== 'HEDGE').length;
+  const maxPositions = profile.maxPositions;
+  const blockedByMaxPositions = openPositionsExHedge >= maxPositions;
 
   // Grade all candidates using the classification module
   const gradingCtx: GradingContext = {
@@ -1287,9 +1301,21 @@ async function runAutoTrade(session: Session) {
     allReady.sort((a, b) => b.rankScore - a.rankScore);
     const allEligible = allReady.map(c => ({ ticker: c.ticker, rankScore: c.rankScore, distancePercent: c.distancePercent }));
 
-    await sendSessionSummary('scan', { regime: scanResult.regime, readyCount: scanResult.readyCount, totalScanned: scanResult.totalScanned }, allEligible, [], []);
+    await sendSessionSummary(userId, 'scan', { regime: scanResult.regime, readyCount: scanResult.readyCount, totalScanned: scanResult.totalScanned }, allEligible, [], []);
     await prisma.heartbeat.create({
-      data: { kind: 'AUTO_TRADE', status: 'OK', details: JSON.stringify({ type: 'auto-trade', session: 'scan', scanned: scanResult.totalScanned, ready: allReady.length }) },
+      data: {
+        kind: 'AUTO_TRADE',
+        status: 'OK',
+        details: JSON.stringify({
+          type: 'auto-trade',
+          session: 'scan',
+          scanned: scanResult.totalScanned,
+          ready: allReady.length,
+          openPositionsExHedge,
+          maxPositions,
+          blockedByMaxPositions,
+        }),
+      },
     });
     await prisma.$disconnect();
     return;
@@ -1408,7 +1434,8 @@ async function runAutoTrade(session: Session) {
     };
   });
 
-  for (const candidate of readyCandidates) {
+  for (let candidateIndex = 0; candidateIndex < readyCandidates.length; candidateIndex++) {
+    const candidate = readyCandidates[candidateIndex];
     // SAFETY CAP — attempt-based, not success-based. See definition above.
     if (tradesAttempted >= MAX_TRADES_PER_SESSION) {
       skipped.push({ ticker: candidate.ticker, reason: `Session attempt cap reached (${MAX_TRADES_PER_SESSION})` });
@@ -1592,7 +1619,7 @@ async function runAutoTrade(session: Session) {
 
     // Rate limit: wait 3s between attempts (use attempts, not successes, so we still
     // pace correctly when failures dominate).
-    if (tradesAttempted < MAX_TRADES_PER_SESSION && !sessionAbortReason && readyCandidates.indexOf(candidate) < readyCandidates.length - 1) {
+    if (tradesAttempted < MAX_TRADES_PER_SESSION && !sessionAbortReason && candidateIndex < readyCandidates.length - 1) {
       await new Promise(r => setTimeout(r, 3000));
     }
   }
@@ -1603,6 +1630,7 @@ async function runAutoTrade(session: Session) {
 
   // ── Session summary ──
   await sendSessionSummary(
+    userId,
     session,
     { regime: scanResult.regime, readyCount: scanResult.readyCount, totalScanned: scanResult.totalScanned },
     eligible,
@@ -1629,6 +1657,9 @@ async function runAutoTrade(session: Session) {
         executed: successCount,
         failed: failCount,
         unprotected: unprotectedCount,
+        openPositionsExHedge,
+        maxPositions,
+        blockedByMaxPositions,
         skipped: skipped.length,
         skipReasons: skipped.map(s => ({ ticker: s.ticker, reason: s.reason })),
         trades: tradeResults.map(r => ({ ticker: r.ticker, success: r.success, stopPlaced: r.stopPlaced })),

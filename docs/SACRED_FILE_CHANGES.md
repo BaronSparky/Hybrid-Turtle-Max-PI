@@ -29,6 +29,28 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-08-21 - pending - Auto-trade emits heartbeats on silent skip paths + capacity diagnostics
+
+- File(s):
+  - `src/cron/auto-trade.ts`:
+    - Added an `AUTO_TRADE` heartbeat write (`status: 'SKIPPED'`) to the three early exits that previously returned without one: no-T212-account (`reason: 'no-t212-account'`), zero-equity (`reason: 'zero-equity'`, plus the `equity` value), and the health gate (`reason: 'health-gate'`, plus `healthGate.reason` as `message` and `scanned`).
+    - Added `openPositionsExHedge`, `maxPositions`, `blockedByMaxPositions` to the scan-session and trading-session heartbeat payloads, derived from the already-loaded `existingPositions` and `RISK_PROFILES[riskProfile].maxPositions`.
+    - Threaded `userId` into `sendSessionSummary` as its first parameter, replacing two hardcoded `'default-user'` literals in its `prisma.position` queries. All four call sites updated.
+    - Replaced `readyCandidates.indexOf(candidate)` in the rate-limit branch with the loop index (`for (let candidateIndex = ...)`).
+- Why: Six gates (weekend, market-holiday, early-close, kill-switch, operating-mode, regime) already wrote a heartbeat on exit; three did not. When those three fired, no `AUTO_TRADE` row was written at all, making a blocked run indistinguishable from the cron failing to execute. The capacity fields answer "was this a no-trade because the portfolio was full, or because nothing triggered?" without inference from `skipReasons` prose.
+- Behaviour preserved:
+  - No gate logic changed. Every heartbeat write is additive and placed immediately before an existing `prisma.$disconnect(); return;` pair, so the exit conditions, ordering, and short-circuit semantics are identical.
+  - `evaluateHealthGate`, `revalidateLivePrice`, and `validateInstrumentCurrency` are untouched.
+  - Risk gates, position sizing, stop-placement tiers, account routing, the `MAX_TRADES_PER_SESSION` attempt cap, and the terminal-error abort path are untouched.
+  - The `indexOf` -> index swap is behaviour-identical for distinct candidate objects (and strictly more correct if a reference were ever repeated, where `indexOf` would return the first match rather than the current position).
+  - `userId` is `'default-user'` at its single definition in `runAutoTrade`, so the queries inside `sendSessionSummary` resolve to the same value as the literals they replaced.
+- Tests:
+  - `npx vitest run src/cron/auto-trade.test.ts src/cron/auto-trade-stop-retry.test.ts` — pass.
+  - `npx vitest run` — 1784/1785 pass; the single failure (`withRetry > throws after all retries exhausted`, `src/lib/fetch-retry.test.ts`) is a pre-existing 5000ms timeout unrelated to this change.
+  - `npx tsc --noEmit` clean.
+  - Not covered: the heartbeat writes are not exercised at runtime by any test. `runAutoTrade` is not exported and the module self-executes on import, so the suite only reaches Gate 0. Runtime emission is unverified until a gate fires in production.
+- Author: GitHub Copilot (agent), on user instruction.
+
 ### 2026-06-08 - pending - Entry revalidation forces a fresh quote
 
 - File(s):
