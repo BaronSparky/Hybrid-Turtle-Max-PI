@@ -29,78 +29,35 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
-### 2026-08-24 - pending - Widen initial + trailing stops together; trail from highest HIGH
+### 2026-08-24 - 31e8346 (REVERTED) - Stop widening to 2xATR / trail-from-high - withdrawn before deployment
 
-- File(s):
-  - `src/types/index.ts`:
-    - `ATR_STOP_MULTIPLIER` 1.5 -> 2.0 (Turtle-style 2N initial stop).
-    - `ATR_TRAILING_MULTIPLIER` 1.5 -> 3.0 (Chandelier-style trail).
-  - `src/lib/stop-manager.ts` (SACRED):
-    - `calculateTrailingATRStop` now tracks the highest **high** since entry rather
-      than the highest close, and computes `candidateStop = highestHigh - mult x ATR`.
-      The 1xATR too-tight safeguard now measures from `highestHigh` as well.
-    - Returned field `highestClose` renamed to `highestHigh`, through
-      `generateTrailingStopRecommendations` and its reason string.
-  - `src/components/risk/TrailingStopPanel.tsx`: consumes `highestHigh`; label now
-    reads "Highest high".
-- Why: Two defects, evidenced from production data on 2026-08-24.
-  1. **Level/execution mismatch.** The trail level was derived from closing prices
-     but rests at the broker as a GTC intraday STOP order. 7 of 22 stop-outs were
-     intraday-only — the day closed back *above* the stop — and 6 of those 7
-     recovered above entry within 10 sessions. Deriving the level from highs makes
-     the basis match the execution.
-  2. **The trail was never dormant.** `highestClose - 1.5xATR` equals the initial
-     stop (`entry - 1.5xATR`) at entry, so the position sat on a 1-1.5xATR leash
-     from its high-water mark from day one. The R-ladder (BREAKEVEN at 1.5R) was
-     therefore almost never reached. Across 26 closed trades average win was
-     +0.30R against average loss -0.65R, with the largest win ever +0.54R, while
-     the enriched research set (n=3,262) shows READY candidates average 2.39R of
-     favourable excursion and 44% of READY/WATCH offer >= 2R. Selection was fine;
-     conversion was broken.
-  The two multipliers had to move together: simulation on the actual 26 entries
-  showed delaying/widening the trail while leaving the initial stop at 1.5xATR was
-  WORSE than doing nothing (-12.0R vs -10.3R), because price rarely survived the
-  tight initial stop long enough for the wider trail to matter.
-- Behaviour preserved:
-  - Monotonic enforcement is untouched. `updateStopLoss` still throws
-    `StopLossError` if `newStop < currentStop`; the ratchet inside
-    `calculateTrailingATRStop` still only moves up.
-  - Protection-level ladder, thresholds and ordering unchanged
-    (`getProtectionLevel`, `inferLevelFromStop`, `PROTECTION_LEVELS`,
-    `levelOrder`, the TRAILING_ATR preservation rule).
-  - `calculateProtectionStop` formulas unchanged in shape; LOCK_1R_TRAIL still
-    returns `max(entry + 1R, currentPrice - ATR_TRAILING_MULTIPLIER x ATR)` and
-    still floors at entry + 1R. Only the constant moved.
-  - Divergence guards, alerting, rounding (2dp), the 0.004 no-op epsilon, the
-    1xATR too-tight safeguard, and `shouldSyncBrokerStop` are all unchanged.
-  - Risk per trade is unchanged: position sizing derives shares from
-    `initialRisk = entry - stop`, so a wider stop automatically buys fewer shares.
-    Cash at risk is constant; only share count and stop distance move.
-  - No change to entry logic, ranking, regime gates, or account routing.
-- Blast radius note: `ATR_STOP_MULTIPLIER` is also read by `src/lib/scan-engine.ts`
-  (SACRED), `benchmark-scan.ts`, `modules/early-bird.ts`, `snapshot-sync.ts` and
-  `scripts/audit_harness.ts`. All consume it as `entryTrigger - atr x MULT`, so all
-  widen consistently. `scan-engine.ts` itself was NOT edited.
-- Tests:
-  - `npx vitest run` — 1789/1790 pass. The single failure
-    (`withRetry > throws after all retries exhausted`, `src/lib/fetch-retry.test.ts`)
-    is a pre-existing 5000ms timeout unrelated to this change (baseline was 1784/1785).
-  - `npx tsc --noEmit` clean.
-  - Updated expectations in `src/lib/stop-manager.test.ts` and
-    `src/lib/stop-pipeline.test.ts` that hard-coded the 1.5x parameters.
-  - Replaced the `stop-pipeline.test.ts` block that asserted "tighter stops = more
-    profit locked in winners" — that premise is what this change reverses. It now
-    asserts the invariant that matters: `ATR_TRAILING_MULTIPLIER >
-    ATR_STOP_MULTIPLIER`, plus a test proving the trail stays dormant until the
-    high has advanced `(TRAILING - STOP) x ATR` above entry.
-  - NOT covered: no live fill has exercised the new levels yet. Label `likely`
-    until post-change closed trades accumulate.
-- Caveat recorded deliberately: the exact values (2.0 / 3.0) are NOT validated by
-  the 26-trade sample. Leave-one-out on that sample collapses the apparent
-  advantage (removing one +6.95R trade takes the best variant from -3.09R to
-  -10.04R vs -10.38R for the old rules). 2.0 and 3.0 were chosen because they are
-  published trend-following defaults (Turtle 2N; Chandelier 3xATR), not because
-  they were fitted. Re-assess after 30+ post-change closed trades.
+Recording a change that was committed and then reverted the same day, so the
+reasoning survives and nobody re-derives it.
+
+- File(s) touched then restored: `src/types/index.ts`, `src/lib/stop-manager.ts`
+  (SACRED), `src/lib/stop-manager.test.ts`, `src/lib/stop-pipeline.test.ts`,
+  `src/components/risk/TrailingStopPanel.tsx`.
+- What it proposed: `ATR_STOP_MULTIPLIER` 1.5 -> 2.0, `ATR_TRAILING_MULTIPLIER`
+  1.5 -> 3.0, and trailing from the highest HIGH rather than the highest close.
+- Why it was withdrawn: the repo was stale. The live Pi had already been running
+  `ATR_STOP_MULTIPLIER = 3.0` plus `TRAIL_ACTIVATION_R = 2.0` since 2026-08-18,
+  backed by a backtest over 11,790 signals across 5 years. This change was derived
+  from 26 closed trades. Shipping it would have **cut the initial stop from 3.0x to
+  2.0x and deleted the +2R trail activation gate entirely** — undoing the
+  better-evidenced work. It was caught during deployment by diffing the running
+  system against the repo, before any file was written to the Pi.
+- Root cause of the error: git was treated as the source of truth for what
+  production runs. It was not — the Pi is deployed by file copy and had never been
+  reverse-synced. Production state is now captured on branch
+  `prod-snapshot-2026-08-24` (commit ccb8b8c).
+- What survives and is still worth testing: production trails from the highest
+  CLOSE while the stop rests at the broker as an intraday order. Of 22 stop-outs,
+  7 were intraday-only — the day closed back above the stop — and 6 of those 7
+  recovered above entry within 10 sessions. Trailing from the highest HIGH would
+  align the level with the execution basis. That should be evaluated with the
+  existing `scripts/backtest-exit-rules.ts` harness on 11,790 signals, NOT asserted
+  from a 26-trade sample.
+- Behaviour preserved: none of this reached production. The Pi was untouched.
 - Author: GitHub Copilot (agent), on user instruction.
 
 ### 2026-08-21 - pending - Auto-trade emits heartbeats on silent skip paths + capacity diagnostics
