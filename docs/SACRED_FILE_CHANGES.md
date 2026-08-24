@@ -29,6 +29,50 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-08-24 - pending - Health gate: measure staleness in trading time, not wall clock
+
+- File(s):
+  - `src/cron/auto-trade.ts` (SACRED): added a private `weekendHoursBetween()` helper
+    and used it inside `evaluateHealthGate` to discount Saturday/Sunday hours before
+    comparing against `HEALTH_STALE_HOURS`. The constant is unchanged at 30.
+  - `src/cron/auto-trade.test.ts`: 7 new cases in the existing health-gate describe.
+- Why: the gate was silently blocking ALL trading every Monday.
+  - `HealthCheck` is written by nightly, which runs `30 21 * * 1-5` — weekdays only.
+  - The last write of each week is Friday 21:30. Monday's sessions are then 58.8h
+    (08:20) to 71h (20:30) old against a 30h wall-clock threshold, so every one of
+    the five Monday sessions failed closed with "no new entries".
+  - Observed in production: `logs/auto-trade.log` 2026-08-24 14:59 reported
+    "Health: stale (65h old > 30h)"; `HealthCheck.runDate` was 2026-08-21T20:34Z.
+  - Cost was roughly one trading day in five, lost silently. It also explains the
+    recurring "nothing has traded" reports, previously attributed to weak candidates.
+  - The gate's INTENT was always right ("did the last nightly run?"). Only its
+    arithmetic was wrong: it measured wall clock while the producer runs weekdays.
+- Behaviour preserved — the guard keeps its teeth:
+  - A genuinely missed Friday nightly STILL blocks on Monday: a Thursday record is
+    ~34.8h of trading time after the discount, which exceeds 30h. Covered by test
+    "still BLOCKS on Monday when the Friday nightly actually failed".
+  - Mid-week behaviour is bit-identical — no weekend falls in the interval, so the
+    discount is zero. The existing boundary, missing-record, RED, lowercase and
+    AMBER tests all pass unchanged (fixture date 2026-05-29 is a Friday).
+  - Fail-closed semantics intact: absent, non-finite, stale and RED all still block.
+  - RED still blocks even when the discount makes the record fresh.
+  - The weekend walk only runs when a record already looks stale, and steps by
+    calendar day (not fixed 24h) so a DST change cannot shift the boundary. It has
+    a defensive `break` so a bad clock cannot loop forever.
+  - No change to gates, sizing, routing, stop tiers, execution or the anti-chase
+    guard. `HEALTH_STALE_HOURS` deliberately NOT raised — widening it would blunt
+    detection of a genuinely missed weekday nightly.
+- Holiday check: `nightly.ts` inspects holidays only to annotate its summary
+  (L215-230) and calls `runHealthCheck` unconditionally (L275), so a bank-holiday
+  Monday still writes a record and Tuesday is unaffected.
+- Tests: `npx vitest run` 1870/1871 pass — the single failure
+  (`withRetry > throws after all retries exhausted`) is the pre-existing 5000ms
+  timeout. `npx tsc --noEmit` clean. `auto-trade.test.ts` 64/64.
+  Not covered: the gate is still not exercised end-to-end, because `runAutoTrade`
+  is unexported and the module self-executes on import. Runtime proof comes from
+  the next live session's log.
+- Author: GitHub Copilot (agent), on user instruction.
+
 ### 2026-08-24 - pending - Consolidation merge: restore lost fill instrumentation in auto-trade
 
 Merges `agents/i-am-having-some-issues-with-previous-copilot` into main. That

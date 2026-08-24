@@ -265,9 +265,38 @@ export function realisedGateFootprint(
  *  among recorded states. Health is written by the nightly pipeline, so a
  *  record older than HEALTH_STALE_HOURS means the latest nightly is missing.
  *
+ *  2026-08-24: staleness is measured in TRADING time, not wall clock. Nightly runs
+ *  Mon-Fri, so a Friday record is the freshest one obtainable until Monday night;
+ *  counting the weekend blocked all five Monday sessions every week.
+ *
  *  Pure — unit-testable without prisma/network.
  */
 export const HEALTH_STALE_HOURS = 30;
+
+/** Hours between two instants that fall on a Saturday or Sunday.
+ *  Steps by calendar day rather than fixed 24h so a DST change cannot shift the
+ *  day boundary. Only called when a record already looks stale, so the walk is rare. */
+function weekendHoursBetween(startMs: number, endMs: number): number {
+  if (!(endMs > startMs)) return 0;
+  let weekendMs = 0;
+  const cursor = new Date(startMs);
+  cursor.setHours(0, 0, 0, 0);
+  while (cursor.getTime() < endMs) {
+    const dayStart = cursor.getTime();
+    const next = new Date(cursor);
+    next.setDate(next.getDate() + 1);
+    const dayEnd = next.getTime();
+    if (dayEnd <= dayStart) break; // defensive: never loop forever on a bad clock
+    const weekday = cursor.getDay();
+    if (weekday === 0 || weekday === 6) {
+      const from = Math.max(dayStart, startMs);
+      const to = Math.min(dayEnd, endMs);
+      if (to > from) weekendMs += to - from;
+    }
+    cursor.setTime(dayEnd);
+  }
+  return weekendMs / (1000 * 60 * 60);
+}
 
 export function evaluateHealthGate(
   health: { overall: string | null; runDate: Date } | null | undefined,
@@ -277,11 +306,26 @@ export function evaluateHealthGate(
   if (!health) {
     return { block: true, reason: 'Health: no health check on record — fail-closed (no entries)' };
   }
-  const ageHours = (nowMs - health.runDate.getTime()) / (1000 * 60 * 60);
-  if (!Number.isFinite(ageHours) || ageHours > staleHours) {
+  const elapsedHours = (nowMs - health.runDate.getTime()) / (1000 * 60 * 60);
+  if (!Number.isFinite(elapsedHours)) {
     return {
       block: true,
-      reason: `Health: stale (${Number.isFinite(ageHours) ? Math.round(ageHours) : '∞'}h old > ${staleHours}h) — fail-closed (no entries)`,
+      reason: `Health: stale (∞h old > ${staleHours}h) — fail-closed (no entries)`,
+    };
+  }
+  // Nightly writes health Mon-Fri only, so weekend hours are not evidence that a
+  // run was missed. Discount them, otherwise every Monday session blocks on a
+  // Friday record that is in fact the freshest one possible.
+  const ageHours = elapsedHours > staleHours
+    ? elapsedHours - weekendHoursBetween(health.runDate.getTime(), nowMs)
+    : elapsedHours;
+  if (ageHours > staleHours) {
+    const elapsedNote = Math.round(elapsedHours) !== Math.round(ageHours)
+      ? `, ${Math.round(elapsedHours)}h elapsed`
+      : '';
+    return {
+      block: true,
+      reason: `Health: stale (${Math.round(ageHours)}h of trading time${elapsedNote} > ${staleHours}h) — fail-closed (no entries)`,
     };
   }
   if (String(health.overall ?? '').toUpperCase() === 'RED') {

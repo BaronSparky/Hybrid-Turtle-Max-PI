@@ -519,6 +519,58 @@ describe('auto-trade: health gate fail-closed', () => {
     expect(evaluateHealthGate({ overall: 'red', runDate: hoursAgo(2) }, now).block).toBe(true);
   });
 
+  // ── Weekend discount (2026-08-24) ──
+  // Nightly runs Mon-Fri, so a Friday record is the freshest obtainable until
+  // Monday night. Counting weekend hours blocked every Monday session.
+  describe('weekend staleness discount', () => {
+    const friNightly = new Date(2026, 7, 21, 21, 30); // Fri 21 Aug, nightly ran
+    const thuNightly = new Date(2026, 7, 20, 21, 30); // Thu 20 Aug
+    const monOpen = new Date(2026, 7, 24, 8, 20).getTime(); // Mon 24 Aug, uk session
+    const monLate = new Date(2026, 7, 24, 20, 30).getTime(); // Mon us-close session
+
+    it('allows Monday sessions on a Friday-night health record', () => {
+      // 58.8h of wall clock, but only ~10.8h once the weekend is discounted.
+      const gate = evaluateHealthGate({ overall: 'GREEN', runDate: friNightly }, monOpen);
+      expect(gate.block).toBe(false);
+    });
+
+    it('still allows the last Monday session of the day', () => {
+      expect(evaluateHealthGate({ overall: 'GREEN', runDate: friNightly }, monLate).block).toBe(false);
+    });
+
+    it('still BLOCKS on Monday when the Friday nightly actually failed', () => {
+      // Thursday record: ~34.8h of trading time even after discounting the weekend.
+      const gate = evaluateHealthGate({ overall: 'GREEN', runDate: thuNightly }, monOpen);
+      expect(gate.block).toBe(true);
+      expect(gate.reason).toMatch(/stale/i);
+    });
+
+    it('reports trading time and wall clock separately when they differ', () => {
+      const gate = evaluateHealthGate({ overall: 'GREEN', runDate: thuNightly }, monOpen);
+      expect(gate.reason).toMatch(/trading time/i);
+      expect(gate.reason).toMatch(/elapsed/i);
+    });
+
+    it('does not discount anything for a mid-week gap', () => {
+      // Tue 21:30 -> Thu 10:00 is 36.5h with no weekend to remove.
+      const tueNightly = new Date(2026, 7, 18, 21, 30);
+      const thuMorning = new Date(2026, 7, 20, 10, 0).getTime();
+      expect(evaluateHealthGate({ overall: 'GREEN', runDate: tueNightly }, thuMorning).block).toBe(true);
+    });
+
+    it('a fresh weekday record is unaffected by the discount path', () => {
+      const wedNightly = new Date(2026, 7, 19, 21, 30);
+      const thuMorning = new Date(2026, 7, 20, 8, 20).getTime();
+      expect(evaluateHealthGate({ overall: 'GREEN', runDate: wedNightly }, thuMorning).block).toBe(false);
+    });
+
+    it('RED still blocks even when the weekend discount makes it fresh', () => {
+      const gate = evaluateHealthGate({ overall: 'RED', runDate: friNightly }, monOpen);
+      expect(gate.block).toBe(true);
+      expect(gate.reason).toBe('Health: RED');
+    });
+  });
+
   it('blocks a stale RED record (staleness checked before colour)', () => {
     const gate = evaluateHealthGate({ overall: 'RED', runDate: hoursAgo(HEALTH_STALE_HOURS + 5) }, now);
     expect(gate.block).toBe(true);
