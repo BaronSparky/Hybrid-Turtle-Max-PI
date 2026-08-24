@@ -81,6 +81,57 @@ describe('simulate — exit rule engine', () => {
   });
 });
 
+describe('trailFrom — trail anchor', () => {
+  // Gate met on bar1 (close 130 = +2R). Bar1 high is 140, close 130.
+  // close-anchored stop = 130 - 1.5*10 = 115; high-anchored = 140 - 1.5*10 = 125.
+  const bars = [bar(140, 99, 130), bar(141, 120, 135)];
+
+  it('defaults to the running high CLOSE, matching production', () => {
+    const r = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 1.5, gateR: 1 });
+    // stop 115 never touched (bar2 low 120) => marks to last close 135 => +2.333R
+    expect(r).toBeCloseTo((135 - 100) / 15, 6);
+  });
+
+  it('sits tighter when anchored to the running HIGH, and can stop out where close-anchoring would not', () => {
+    const r = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 1.5, gateR: 1, trailFrom: 'high' });
+    // stop 125, bar2 low 120 breaches => exit 125 => (125-100)/15 = +1.667R
+    expect(r).toBeCloseTo((125 - 100) / 15, 6);
+  });
+});
+
+describe('stopBasis — close-confirmed stops', () => {
+  it('ignores an intraday dip that closes back above the stop', () => {
+    // Initial stop 85. Bar1 dips to 84 but closes 95 — a resting order would fill.
+    const bars = [bar(101, 84, 95), bar(102, 96, 101)];
+    const intraday = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null });
+    const closeBased = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null, stopBasis: 'close' });
+    expect(intraday).toBeCloseTo(-1, 6);
+    expect(closeBased).toBeCloseTo((101 - 100) / 15, 6);
+  });
+
+  it('exits at the NEXT open once a close confirms the breach', () => {
+    // Bar1 closes 80 (below stop 85). Next bar opens 78 → that is the fill.
+    const bars = [bar(101, 79, 80), bar(85, 77, 84, 78)];
+    const r = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null, stopBasis: 'close' });
+    expect(r).toBeCloseTo((78 - 100) / 15, 6);
+  });
+
+  it('can lose more than 1R on a gap, because there is no resting order', () => {
+    // Close 70 confirms, next open gaps to 60. Intraday basis would have filled at 85.
+    const bars = [bar(101, 69, 70), bar(65, 55, 62, 60)];
+    const closeBased = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null, stopBasis: 'close' })!;
+    const intraday = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null })!;
+    expect(closeBased).toBeLessThan(-2);
+    expect(intraday).toBeCloseTo(-1, 6);
+  });
+
+  it('falls back to the confirming close when no next bar exists', () => {
+    const bars = [bar(101, 79, 80)];
+    const r = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null, stopBasis: 'close' });
+    expect(r).toBeCloseTo((80 - 100) / 15, 6);
+  });
+});
+
 describe('costs', () => {
   const rule = { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null, timeExit: 1 };
 

@@ -89,6 +89,15 @@ interface ExitRule {
   targetR?: number;
   /** Optional exit after N bars regardless. */
   timeExit?: number;
+  /** Anchor the trail to the running high CLOSE (default, = production) or the
+   *  running intraday HIGH. Highs match how a resting broker stop actually
+   *  executes, but sit tighter for the same multiple. */
+  trailFrom?: 'close' | 'high';
+  /** How the stop triggers. 'intraday' (default, = production) fills when a bar's
+   *  low touches the stop, as a resting GTC order does. 'close' only exits when a
+   *  bar CLOSES below the stop and then fills at the next open — it ignores
+   *  intraday noise but forfeits the resting order, so gaps can lose beyond 1R. */
+  stopBasis?: 'intraday' | 'close';
 }
 
 const RULES: ExitRule[] = [
@@ -102,6 +111,11 @@ const RULES: ExitRule[] = [
   { name: 'H  2.5ATR, no trail, hold 20d', stopAtr: 2.5, trailAtr: 99, gateR: null, timeExit: 20 },
   { name: 'I  2.5ATR, no trail, hold 40d', stopAtr: 2.5, trailAtr: 99, gateR: null, timeExit: 40 },
   { name: 'J  3.0ATR, no trail, hold 40d', stopAtr: 3.0, trailAtr: 99, gateR: null, timeExit: 40 },
+  // E is the live rule. K-N vary one thing at a time against it.
+  { name: 'K  =E but trail from HIGH', stopAtr: 3.0, trailAtr: 3.0, gateR: 2, trailFrom: 'high' },
+  { name: 'L  =E but close-confirmed stop', stopAtr: 3.0, trailAtr: 3.0, gateR: 2, stopBasis: 'close' },
+  { name: 'M  =K widened to 3.5 trail', stopAtr: 3.0, trailAtr: 3.5, gateR: 2, trailFrom: 'high' },
+  { name: 'N  =E but both changes', stopAtr: 3.0, trailAtr: 3.0, gateR: 2, trailFrom: 'high', stopBasis: 'close' },
 ];
 
 /**
@@ -125,6 +139,9 @@ export function simulate(entry: number, atr: number, forward: Bar[], rule: ExitR
   const R = rule.stopAtr * atr;
   let stop = entry - R;
   let highClose = entry;
+  let highHigh = entry;
+  const anchorOn = rule.trailFrom ?? 'close';
+  const triggerOn = rule.stopBasis ?? 'intraday';
 
   // Round-trip cost expressed in R, so it scales correctly against stop width.
   const costR = (costBps / 10_000) * entry / R;
@@ -132,12 +149,21 @@ export function simulate(entry: number, atr: number, forward: Bar[], rule: ExitR
   const limit = Math.min(forward.length, rule.timeExit ?? MAX_HOLD);
   for (let k = 0; k < limit; k++) {
     const b = forward[k];
-    // Stop assumed to fill before any target on the same bar.
-    if (b.low <= stop) return (stop - entry) / R - costR;
+    if (triggerOn === 'intraday') {
+      // Stop assumed to fill before any target on the same bar.
+      if (b.low <= stop) return (stop - entry) / R - costR;
+    } else if (b.close < stop) {
+      // No resting order, so the fill is the next open and a gap can exceed 1R.
+      const next = forward[k + 1];
+      const exitPx = next && next.open > 0 ? next.open : b.close;
+      return (exitPx - entry) / R - costR;
+    }
     if (rule.targetR && b.high >= entry + rule.targetR * R) return rule.targetR - costR;
     if (b.close > highClose) highClose = b.close;
+    if (b.high > highHigh) highHigh = b.high;
     if (rule.gateR !== null && (highClose - entry) / R >= rule.gateR) {
-      stop = Math.max(stop, highClose - rule.trailAtr * atr);
+      const anchor = anchorOn === 'high' ? highHigh : highClose;
+      stop = Math.max(stop, anchor - rule.trailAtr * atr);
     }
   }
   return (forward[limit - 1].close - entry) / R - costR;
@@ -235,6 +261,21 @@ async function main(): Promise<void> {
   line('ideal close, no cost', run(combo, RULES[4], IDEAL));
   line('next-open, no cost', run(combo, RULES[4], REAL_NOCOST));
   line(`next-open + ${COST_BPS}bps`, run(combo, RULES[4], REAL));
+
+  // Close-confirmed stops give up the resting broker order, so a gap can lose far
+  // more than 1R. Expectancy alone would hide that, hence the tail columns.
+  console.log('\nTAIL RISK — combo, realistic. E is live; K/L/M/N are the variants.');
+  console.log(`${''.padEnd(32)} ${'n'.padStart(6)}  ${'avgR'.padStart(7)}  ${'worstR'.padStart(7)}  ${'<-1R%'.padStart(6)}  ${'<-2R%'.padStart(6)}`);
+  for (const rule of [RULES[4], RULES[10], RULES[11], RULES[12], RULES[13]]) {
+    const rs = run(combo, rule, REAL).map((x) => x.r);
+    if (rs.length === 0) { console.log(`${rule.name.padEnd(32)} ${'—'.padStart(6)}`); continue; }
+    const worse1 = (rs.filter((r) => r < -1).length / rs.length) * 100;
+    const worse2 = (rs.filter((r) => r < -2).length / rs.length) * 100;
+    console.log(
+      `${rule.name.padEnd(32)} ${String(rs.length).padStart(6)}  ${mean(rs).toFixed(3).padStart(7)}  ` +
+      `${Math.min(...rs).toFixed(2).padStart(7)}  ${worse1.toFixed(1).padStart(5)}%  ${worse2.toFixed(1).padStart(5)}%`,
+    );
+  }
 
   console.log('\nR is per-trade expectancy in units of initial risk.');
   console.log('byDayR collapses each signal-day to one observation before averaging.');
