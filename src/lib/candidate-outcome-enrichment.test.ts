@@ -1,5 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeForwardMetrics } from './candidate-outcome-enrichment';
+
+const mocks = vi.hoisted(() => ({
+  findMany: vi.fn(),
+  update: vi.fn(),
+  getDailyPrices: vi.fn(),
+}));
+
+vi.mock('./prisma', () => ({
+  default: { candidateOutcome: { findMany: mocks.findMany, update: mocks.update } },
+}));
+vi.mock('./market-data', () => ({ getDailyPrices: mocks.getDailyPrices }));
 
 describe('candidate-outcome-enrichment', () => {
   describe('computeForwardMetrics', () => {
@@ -145,6 +156,44 @@ describe('candidate-outcome-enrichment', () => {
       expect(result.reached1R).toBe(true);        // close 115 > 107
       expect(result.reached2R).toBe(true);        // close 115 > 112
       expect(result.reached3R).toBe(false);       // close max 115 < 117 (3R threshold)
+    });
+  });
+
+  describe('enrichCandidateOutcomes bar ordering', () => {
+    beforeEach(() => {
+      vi.clearAllMocks();
+      mocks.update.mockResolvedValue({});
+    });
+
+    it('sorts oldest-first before indexing forward days, despite getDailyPrices returning newest-first', async () => {
+      // close rises 100..120 across 2026-03-01..2026-03-21
+      const oldestFirst = Array.from({ length: 21 }, (_, i) => ({
+        date: `2026-03-${String(i + 1).padStart(2, '0')}`,
+        open: 100,
+        high: 100 + i,
+        low: 100 - i,
+        close: 100 + i,
+        volume: 1,
+      }));
+      mocks.getDailyPrices.mockResolvedValue([...oldestFirst].reverse());
+      mocks.findMany.mockResolvedValue([{
+        id: 'co-1',
+        ticker: 'TEST',
+        scanDate: new Date('2026-02-28T00:00:00Z'),
+        price: 100,
+        entryTrigger: 102,
+        stopPrice: 97,
+      }]);
+
+      const { enrichCandidateOutcomes } = await import('./candidate-outcome-enrichment');
+      const result = await enrichCandidateOutcomes();
+
+      expect(result.enriched).toBe(1);
+      // 5th bar after the scan is 2026-03-05 (close 104) = +4%. Newest-first would give 116 = +16%.
+      expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'co-1' },
+        data: expect.objectContaining({ fwdReturn5d: expect.closeTo(4, 5) }),
+      }));
     });
   });
 });

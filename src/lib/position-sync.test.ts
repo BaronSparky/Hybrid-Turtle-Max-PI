@@ -385,6 +385,77 @@ describe('syncClosedPositions order-history usage', () => {
     }));
   });
 
+  it('records the broker fill time as exitDate, not the time the sync happened to run', async () => {
+    vi.setSystemTime(new Date('2026-05-02T00:00:00Z'));
+    mocks.positionFindMany.mockResolvedValue([makeDbPosition('VOD')]);
+    mocks.getPositions.mockResolvedValue([makePosition('SHEL', 2500)]);
+    mocks.getOrderHistory.mockResolvedValue([makeSellOrder('VOD')]);
+
+    const { syncClosedPositions } = await import('./position-sync');
+    await syncClosedPositions('default-user', { detectUntrackedSales: false });
+
+    expect(mocks.positionUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'position-VOD' },
+      data: expect.objectContaining({ exitDate: new Date('2026-04-30T10:00:00Z') }),
+    }));
+    // entry 2026-04-01T09:00Z -> fill 2026-04-30T10:00Z is 29 days; the sync clock implies 30
+    expect(mocks.tradeLogCreate).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        tradeDate: new Date('2026-04-30T10:00:00Z'),
+        daysHeld: 29,
+      }),
+    }));
+  });
+
+  it('falls back to the sync time when the broker reports no fill timestamp', async () => {
+    const syncedAt = new Date('2026-05-02T00:00:00Z');
+    vi.setSystemTime(syncedAt);
+    mocks.positionFindMany.mockResolvedValue([makeDbPosition('VOD')]);
+    mocks.getPositions.mockResolvedValue([makePosition('SHEL', 2500)]);
+    mocks.getOrderHistory.mockResolvedValue([{
+      id: 12345,
+      ticker: 'VOD_UK_EQ',
+      type: 'SELL',
+      side: 'SELL' as const,
+      status: 'FILLED',
+      quantity: 10,
+      filledQuantity: 10,
+      filledValue: 720,
+      dateCreated: '2026-04-30T09:59:00Z',
+      initiatedFrom: 'STOP_LOSS',
+    }]);
+
+    const { syncClosedPositions } = await import('./position-sync');
+    await syncClosedPositions('default-user', { detectUntrackedSales: false });
+
+    expect(mocks.positionUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'position-VOD' },
+      data: expect.objectContaining({ exitDate: syncedAt }),
+    }));
+  });
+
+  it('rejects a fill timestamp that predates the entry rather than recording a negative holding period', async () => {
+    const syncedAt = new Date('2026-05-02T00:00:00Z');
+    vi.setSystemTime(syncedAt);
+    const staleOrder = makeSellOrder('VOD');
+    staleOrder.fills[0].filledAt = '2026-03-01T10:00:00Z';
+    staleOrder.dateExecuted = '2026-03-01T10:00:00Z';
+    mocks.positionFindMany.mockResolvedValue([makeDbPosition('VOD')]);
+    mocks.getPositions.mockResolvedValue([makePosition('SHEL', 2500)]);
+    mocks.getOrderHistory.mockResolvedValue([staleOrder]);
+
+    const { syncClosedPositions } = await import('./position-sync');
+    await syncClosedPositions('default-user', { detectUntrackedSales: false });
+
+    expect(mocks.positionUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'position-VOD' },
+      data: expect.objectContaining({ exitDate: syncedAt }),
+    }));
+    expect(mocks.tradeLogCreate).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ daysHeld: 30 }),
+    }));
+  });
+
   it('self-heals a fully-sold (flat) account: closes the stale tracked position when T212 returns 0 positions and the summary is flat', async () => {
     mocks.positionFindMany.mockResolvedValue([makeDbPosition('HON')]);
     mocks.getPositions.mockResolvedValue([]); // T212 Invest fully flat

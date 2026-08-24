@@ -751,6 +751,8 @@ async function closePosition(
   // 2. Determine exit reason
   const exitReason = determineExitReason(exitPrice, candidate.currentStop, matchedOrder);
 
+  const exitDate = resolveExitDate(matchedOrder, candidate.entryDate, now);
+
   // 3. Calculate P&L — prefer T212's own walletImpact if available
   let realisedPnlGbp: number;
   let fxRateUsed: number | null = null;
@@ -797,7 +799,7 @@ async function closePosition(
     : null;
 
   // 4. Calculate holding days
-  const daysHeld = Math.floor((now.getTime() - candidate.entryDate.getTime()) / 86400000);
+  const daysHeld = Math.floor((exitDate.getTime() - candidate.entryDate.getTime()) / 86400000);
 
   // 5. Atomic update: position + trade log in a single transaction
   await prisma.$transaction(async (tx) => {
@@ -807,7 +809,7 @@ async function closePosition(
       data: {
         status: 'CLOSED',
         exitPrice,
-        exitDate: now,
+        exitDate,
         exitReason,
         exitProfitR: realisedPnlR,
         realisedPnlGbp,
@@ -825,7 +827,7 @@ async function closePosition(
           userId: candidate.userId,
           positionId: candidate.positionId,
           ticker: candidate.ticker,
-          tradeDate: now,
+          tradeDate: exitDate,
           tradeType,
           decision: 'TAKEN',
           entryPrice: candidate.entryPrice,
@@ -875,11 +877,37 @@ async function closePosition(
     sleeve: candidate.stockSleeve,
     entryNCS: entryLog?.ncsScore ?? null,
     rMultiple: realisedPnlR ?? 0,
-    closedAt: now,
+    closedAt: exitDate,
   }).catch(() => { /* already logged inside logEVRecord */ });
 
   // 7. Send notifications
   await sendClosureNotifications(candidate, exitPrice, exitReason, realisedPnlGbp, realisedPnlR, daysHeld, confidence);
+}
+
+// ── Exit Date Determination ──────────────────────────────────────────
+
+/**
+ * When the closure actually filled at the broker. `now` is only when this sync
+ * happened to run, which can be days after the fill and corrupts daysHeld,
+ * the whipsaw lookback, and every date-based cohort.
+ *
+ * Resolution order mirrors getFillDate() in t212-history-importer.ts. Falls
+ * back to `now` when the broker gives us nothing usable, or when the timestamp
+ * is implausible (unparseable, before entry, or ahead of the sync clock).
+ */
+function resolveExitDate(
+  matchedOrder: T212HistoricalOrder | null,
+  entryDate: Date,
+  now: Date,
+): Date {
+  const raw = matchedOrder?.fills?.[0]?.filledAt ?? matchedOrder?.dateExecuted;
+  if (!raw) return now;
+
+  const filled = new Date(raw);
+  if (Number.isNaN(filled.getTime())) return now;
+  if (filled < entryDate || filled > now) return now;
+
+  return filled;
 }
 
 // ── Exit Price Determination ─────────────────────────────────────────
