@@ -457,6 +457,9 @@ async function executeTrade(
     riskProfile: RiskProfileType;
     atr?: number;
     adx?: number;
+    /** Live quote the decision was made on, for execution instrumentation. */
+    decisionPrice?: number;
+    decisionAt?: Date;
   },
   tradeLog?: ReturnType<typeof createCronLogger>
 ): Promise<TradeResult> {
@@ -818,6 +821,22 @@ async function executeTrade(
             plannedEntry: candidate.entryPrice,
             actualFill: filledPrice,
             slippagePct: candidate.entryPrice ? ((filledPrice - candidate.entryPrice) / candidate.entryPrice) * 100 : null,
+            // ── Execution instrumentation ──
+            // slippagePct above measures fill-vs-TRIGGER, which mixes together
+            // how far price ran before we decided (chase) and how badly the
+            // broker filled against the price we saw (true slippage). These
+            // split it so execution quality can be judged on its own.
+            decisionPrice: candidate.decisionPrice ?? null,
+            decisionAt: candidate.decisionAt ?? null,
+            limitPrice: candidate.maxEntryPrice ?? null,
+            entryExtensionPct:
+              candidate.decisionPrice && candidate.entryPrice
+                ? ((candidate.decisionPrice - candidate.entryPrice) / candidate.entryPrice) * 100
+                : null,
+            brokerSlippagePct:
+              candidate.decisionPrice && candidate.decisionPrice > 0
+                ? ((filledPrice - candidate.decisionPrice) / candidate.decisionPrice) * 100
+                : null,
             fillTime: new Date(),
           },
         });
@@ -1254,6 +1273,11 @@ async function runAutoTrade(session: Session) {
   // calls are bounded by the ready-slate size (typically a handful).
   const liveRevalidationSkipped: Array<{ ticker: string; reason: string }> = [];
   const maxEntryPriceByTicker = new Map<string, number>();
+  /** The live quote each decision was actually made on, captured for execution
+   *  instrumentation. Without it, fill quality can only be measured against the
+   *  breakout trigger, which conflates broker slippage with how far price ran
+   *  between the scan and the decision. */
+  const decisionPriceByTicker = new Map<string, { price: number; at: Date }>();
   if (session !== 'scan' && readyCandidates.length > 0) {
     const tickers = readyCandidates.map(c => c.ticker);
     const livePrices = await getBatchPrices(tickers, /* forceRefresh */ true).catch((err) => {
@@ -1268,6 +1292,10 @@ async function runAutoTrade(session: Session) {
         readyCandidates.splice(i, 1);
       } else {
         maxEntryPriceByTicker.set(c.ticker, decision.maxEntryPrice);
+        const live = livePrices[c.ticker];
+        if (Number.isFinite(live) && live > 0) {
+          decisionPriceByTicker.set(c.ticker, { price: live, at: new Date() });
+        }
       }
     }
     if (liveRevalidationSkipped.length > 0) {
@@ -1562,6 +1590,8 @@ async function runAutoTrade(session: Session) {
       riskProfile,
       atr: candidate.technicals?.atr,
       adx: candidate.technicals?.adx,
+      decisionPrice: decisionPriceByTicker.get(candidate.ticker)?.price,
+      decisionAt: decisionPriceByTicker.get(candidate.ticker)?.at,
     }, log);
 
     tradeResults.push(result);

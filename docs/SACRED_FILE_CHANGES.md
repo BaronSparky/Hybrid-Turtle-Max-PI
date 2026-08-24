@@ -29,6 +29,46 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-08-24 - pending - Consolidation merge: restore lost fill instrumentation in auto-trade
+
+Merges `agents/i-am-having-some-issues-with-previous-copilot` into main. That
+branch was the true origin of the 2026-08-18 production work; main had only ever
+received a copy of it, via the reverse-sync earlier today. This merge makes main
+the single source of truth and lets the branch be retired.
+
+- File(s):
+  - `src/cron/auto-trade.ts` (SACRED): takes the branch's fill instrumentation,
+    which records `decisionPrice`, `decisionAt`, `limitPrice`, `brokerSlippagePct`
+    and `entryExtensionPct` on each ENTRY row. 12 references, merged without
+    conflict on top of the 2026-08-21 heartbeat/capacity work already in main.
+  - Non-sacred, same merge: `deploy/deploy-to-pi.ps1` (Prisma-client regeneration
+    guard), `docs/WORK_LOG.md`, `docs/TRADING-RESUMPTION-CRITERIA.md`.
+- Why this matters — the instrumentation was silently DEAD in production:
+  - The 2026-08-18 migration added the five columns, and the Pi's generated Prisma
+    client knows them, but the Pi's `auto-trade.ts` contained ZERO references to
+    them. Exactly 1 of 48 `TradeLog` rows has them populated.
+  - Cause: the instrumented `auto-trade.ts` lived only on this branch. It ran from
+    2026-08-18 until 2026-08-21, when a deploy of `auto-trade.ts` from main (which
+    lacked the instrumentation) overwrote it. The columns have been NULL since.
+  - Consequence: `slippagePct` still conflates chase with true broker slippage —
+    the exact defect the migration was written to fix. Any slippage cohort built
+    from live data before this merge is unreliable.
+- Behaviour preserved:
+  - The merge was clean on this file; no gate, sizing, routing, stop-tier or
+    execution logic was hand-edited. The 2026-08-21 heartbeat/capacity diagnostics
+    and the anti-chase/live-revalidation guards are intact.
+  - Instrumentation writes are additive and all five columns are nullable, so a
+    failure to populate them cannot block or alter an order.
+  - Stop constants remain 3.0 / 3.0 / 2.0 with `TRAIL_ACTIVATION_R`; this merge
+    does not touch `stop-manager.ts` or `types/index.ts` (main already matched).
+- Conflicts and how they were resolved: only `scripts/backtest-exit-rules.ts` and
+  its test conflicted, both "both-added". Main was taken in each case after
+  verifying it is a superset — the test file was +51/-0 against the branch, and
+  the script's 3 "removed" lines were confirmed to be lines refactored in place by
+  today's `trailFrom` / `stopBasis` work, not dropped branch content.
+- Tests: `npx tsc --noEmit` clean; `npx vitest run` — see commit body for counts.
+- Author: GitHub Copilot (agent), on user instruction.
+
 ### 2026-08-24 - pending - Reverse-sync: adopt the live Pi's stop logic into main
 
 Main is being brought into line with what production has actually been running

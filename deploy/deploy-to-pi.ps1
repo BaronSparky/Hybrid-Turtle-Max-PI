@@ -116,6 +116,25 @@ if ($Deps -or $localHash -ne $remoteHash) {
   Write-Host "Dependencies unchanged — skipping npm ci."
 }
 
+# --- 5b. Regenerate the Prisma client when the schema changed ----------------
+# `prisma generate` normally runs via npm's postinstall, which only fires when
+# the lockfile changed and `npm ci` runs. A schema-only change (adding a column)
+# therefore left the Pi running a STALE client that did not know the new fields.
+# That failed silently: writes are wrapped in non-blocking try/catch, so the
+# instrumentation would have logged a warning and dropped every value.
+Write-Step "Checking Prisma schema"
+$localSchemaHash = (Get-FileHash prisma/schema.prisma -Algorithm SHA256).Hash.ToLower()
+# "$(...)" is null-safe; [string]$null inside a subexpression stays null and
+# would throw on .Trim() the first time this file does not exist on the host.
+$remoteSchemaHash = "$(ssh $PiHost "cat $RemoteDir/.deploy-schema-hash 2>/dev/null")".Trim()
+if ($localSchemaHash -ne $remoteSchemaHash) {
+  Write-Host "Schema changed — regenerating Prisma client on the Pi..."
+  ssh $PiHost "cd $RemoteDir && npx prisma generate && echo $localSchemaHash > .deploy-schema-hash"
+  if ($LASTEXITCODE -ne 0) { throw "Remote prisma generate failed." }
+} else {
+  Write-Host "Schema unchanged — client is current."
+}
+
 # --- 6. Restart the service (migrations run in ExecStartPre) ----------------
 # Do NOT migrate here: the live service holds the SQLite DB lock, so a
 # standalone `prisma migrate`/auto-migrate fails with "database is locked".
