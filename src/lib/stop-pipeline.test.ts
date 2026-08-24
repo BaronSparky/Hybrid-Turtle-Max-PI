@@ -13,6 +13,7 @@ import {
   getProtectionLevel,
 } from './stop-manager';
 import type { ProtectionLevel } from '@/types';
+import { ATR_STOP_MULTIPLIER, ATR_TRAILING_MULTIPLIER } from '@/types';
 
 /**
  * Replicates the exact filter logic from GET /api/stops route.ts.
@@ -92,10 +93,10 @@ describe('stop recommendation pipeline E2E', () => {
 
     it('LOCK_1R_TRAIL uses ATR_TRAILING_MULTIPLIER constant', () => {
       // lockFloor = 100 + 10 = 110
-      // trailing = 150 - 1.5 * 5 = 142.5
-      // max(110, 142.5) = 142.5
+      // trailing = 150 - 3.0 * 5 = 135
+      // max(110, 135) = 135
       const stop = calculateProtectionStop(100, 10, 'LOCK_1R_TRAIL', 150, 5);
-      expect(stop).toBe(142.5);
+      expect(stop).toBe(135);
     });
   });
 
@@ -135,60 +136,54 @@ describe('stop recommendation pipeline E2E', () => {
     });
   });
 
-  describe('ATR multiplier consistency (backtest validation)', () => {
-    // Verify the 1.5x multiplier produces tighter trailing stops than the old 2.0x
-    // This validates that the change from hardcoded 2.0 to ATR_TRAILING_MULTIPLIER (1.5)
-    // produces the expected behavior: tighter stops = more profit locked in winners
+  describe('ATR multiplier consistency', () => {
+    // 2026-08-24: this block previously asserted "tighter stops = more profit
+    // locked in winners". Live evidence reversed it — trailing at 1.5xATR from the
+    // highest CLOSE capped the best of 26 trades at +0.54R, while READY candidates
+    // average 2.39R of favourable excursion. Trail is now 3.0xATR from highest HIGH.
 
-    it('1.5x ATR produces tighter stop than 2.0x', () => {
-      const highestClose = 150;
+    it('3.0x ATR gives more room than the old 1.5x', () => {
+      const highestHigh = 150;
       const atr = 5;
-      const stop_1_5x = highestClose - 1.5 * atr; // 142.5
-      const stop_2_0x = highestClose - 2.0 * atr; // 140.0
-      expect(stop_1_5x).toBeGreaterThan(stop_2_0x);
-      expect(stop_1_5x).toBe(142.5);
+      const stop_3_0x = highestHigh - 3.0 * atr; // 135
+      const stop_1_5x = highestHigh - 1.5 * atr; // 142.5
+      expect(stop_3_0x).toBeLessThan(stop_1_5x);
+      expect(stop_3_0x).toBe(135);
     });
 
-    it('calculateProtectionStop for LOCK_1R_TRAIL uses 1.5x multiplier', () => {
-      // Trailing: 150 - 1.5 * 5 = 142.5, Lock floor: 110
+    it('calculateProtectionStop for LOCK_1R_TRAIL uses the 3.0x multiplier', () => {
+      // Trailing: 150 - 3.0 * 5 = 135, Lock floor: 110
       const stop = calculateProtectionStop(100, 10, 'LOCK_1R_TRAIL', 150, 5);
-      expect(stop).toBe(142.5); // Not 140 (which would be 2.0x)
+      expect(stop).toBe(135); // Not 142.5 (the old 1.5x)
     });
 
-    it('tighter stop means more profit locked on winners', () => {
-      // Scenario: position entry 100, risk 10, price rallied to 150, ATR 5
+    it('trail multiplier must stay wider than the initial-stop multiplier', () => {
+      // The initial stop sits ATR_STOP_MULTIPLIER below ENTRY; the trail sits
+      // ATR_TRAILING_MULTIPLIER below the HIGHEST HIGH. At entry those share an
+      // anchor, so a trail <= the stop multiplier would place the trail at or above
+      // the initial stop on day one and exit the first ordinary pullback.
+      expect(ATR_TRAILING_MULTIPLIER).toBeGreaterThan(ATR_STOP_MULTIPLIER);
+    });
+
+    it('the trail stays dormant until price has actually advanced', () => {
       const entry = 100;
-      const risk = 10;
-      const price = 150;
       const atr = 5;
+      const initialStop = entry - ATR_STOP_MULTIPLIER * atr;
 
-      const trailingStop_1_5x = price - 1.5 * atr; // 142.5
-      const trailingStop_2_0x = price - 2.0 * atr; // 140.0
+      // Before any advance the trail sits below the initial stop, so the monotonic
+      // ratchet keeps the initial stop and nothing tightens — an implicit arming gate.
+      expect(entry - ATR_TRAILING_MULTIPLIER * atr).toBeLessThan(initialStop);
 
-      const profitLocked_1_5x = trailingStop_1_5x - entry; // 42.5
-      const profitLocked_2_0x = trailingStop_2_0x - entry; // 40.0
-
-      const rLocked_1_5x = profitLocked_1_5x / risk; // 4.25R
-      const rLocked_2_0x = profitLocked_2_0x / risk; // 4.0R
-
-      expect(rLocked_1_5x).toBeGreaterThan(rLocked_2_0x);
-      expect(rLocked_1_5x).toBe(4.25);
-      expect(rLocked_2_0x).toBe(4.0);
+      // It only overtakes once the high has run (TRAILING - STOP) x ATR above entry.
+      const crossoverHigh = entry + (ATR_TRAILING_MULTIPLIER - ATR_STOP_MULTIPLIER) * atr;
+      expect(crossoverHigh - ATR_TRAILING_MULTIPLIER * atr).toBeCloseTo(initialStop, 10);
     });
 
-    it('1.5x multiplier still gives meaningful room for volatility', () => {
-      // ATR is the average daily range. 1.5x ATR gives ~1.5 days of normal movement
-      // before the stop would be hit. Still reasonable for trend-following.
+    it('3.0x multiplier gives several days of normal movement before stopping out', () => {
       const atr = 3; // e.g. $3 average daily range
-      const room_1_5x = 1.5 * atr; // $4.50
-      const room_2_0x = 2.0 * atr; // $6.00
-
-      // Both give meaningful breathing room (at least 1 day of movement)
-      expect(room_1_5x).toBeGreaterThan(atr);
-      expect(room_2_0x).toBeGreaterThan(atr);
-
-      // 1.5x is tighter but still more than 1 ATR of room
-      expect(room_1_5x).toBe(4.5);
+      const room = ATR_TRAILING_MULTIPLIER * atr; // $9.00
+      expect(room).toBeGreaterThan(atr * 2);
+      expect(room).toBe(9);
     });
 
     it('stop rounding at 2dp does not lose precision for normal prices', () => {

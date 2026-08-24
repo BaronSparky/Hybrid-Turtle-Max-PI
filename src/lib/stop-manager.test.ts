@@ -29,9 +29,9 @@ describe('stop-manager formulas', () => {
   });
 
   it('uses max(lock floor, trailing ATR) for LOCK_1R_TRAIL stop', () => {
-    // Lock floor = 100 + 1*10 = 110, trailing = 150 - 1.5*5 = 142.5
+    // Lock floor = 100 + 1*10 = 110, trailing = 150 - 3.0*5 = 135
     const stop = calculateProtectionStop(100, 10, 'LOCK_1R_TRAIL', 150, 5);
-    expect(stop).toBe(142.5);
+    expect(stop).toBe(135);
   });
 
   it('recommends breakeven upgrade when +1.5R is reached', () => {
@@ -55,12 +55,12 @@ describe('stop-manager formulas', () => {
     // Entry: 100, risk: 10, current stop: 90 (INITIAL)
     // Price at 130 = 3R → LOCK_1R_TRAIL
     // Lock floor = 100 + 1*10 = 110
-    // Trailing ATR = 130 - 1.5*5 = 122.5
-    // Should pick max(110, 122.5) = 122.5
+    // Trailing ATR = 130 - 3.0*5 = 115
+    // Should pick max(110, 115) = 115
     const rec = calculateStopRecommendation(130, 100, 10, 90, 'INITIAL', 5);
     expect(rec).not.toBeNull();
     expect(rec?.newLevel).toBe('LOCK_1R_TRAIL');
-    expect(rec?.newStop).toBe(122.5);
+    expect(rec?.newStop).toBe(115);
   });
 
   it('falls back to lock floor when ATR is not provided for LOCK_1R_TRAIL', () => {
@@ -76,19 +76,19 @@ describe('stop-manager formulas', () => {
   it('calculateStopRecommendation returns price-based level (not stop-based)', () => {
     // Entry=200, risk=6, currentStop=200 (BREAKEVEN), price=225, ATR=4.5
     // Price-based R = (225-200)/6 = 4.17 → LOCK_1R_TRAIL
-    // Stop = max(200+6, 225-1.5*4.5) = max(206, 218.25) = 218.25
-    // Stop-based R = (218.25-200)/6 = 3.04 → LOCK_1R_TRAIL (same with 1.5x multiplier)
+    // Stop = max(200+6, 225-3.0*4.5) = max(206, 211.5) = 211.5
+    // Stop-based R = (211.5-200)/6 = 1.92 → would infer BREAKEVEN, so this test
+    // still proves the level comes from PRICE, not from the stop's position.
     const rec = calculateStopRecommendation(225, 200, 6, 200, 'BREAKEVEN', 4.5);
     expect(rec).not.toBeNull();
     expect(rec?.newLevel).toBe('LOCK_1R_TRAIL');
-    expect(rec?.newStop).toBe(218.25);
+    expect(rec?.newStop).toBe(211.5);
   });
 
   it('recommendation level should be passed to updateStopLoss to avoid re-derivation mismatch', () => {
     // This test documents the contract: the caller should forward rec.newLevel
     // to updateStopLoss so the DB gets the price-based level, not stop-based.
-    // With ATR_TRAILING_MULTIPLIER=1.5: stop = max(206, 225-6.75) = 218.25
-    // Stop-based R = (218.25-200)/6 = 3.04 → LOCK_1R_TRAIL (matches price-based)
+    // With ATR_TRAILING_MULTIPLIER=3.0: stop = max(206, 225-13.5) = 211.5
     const rec = calculateStopRecommendation(225, 200, 6, 200, 'BREAKEVEN', 4.5);
     expect(rec).not.toBeNull();
     expect(rec!.newLevel).toBe('LOCK_1R_TRAIL');
@@ -270,7 +270,8 @@ describe('calculateTrailingATRStop regressions', () => {
 
     const baseResult = await calculateTrailingATRStop('TEST', 114, entryDate, 100, 2.0);
     expect(baseResult).not.toBeNull();
-    expect(baseResult?.trailingStop).toBe(119.26);
+    // Trailed from the highest HIGH (close + 1.185), not the highest close.
+    expect(baseResult?.trailingStop).toBe(120.45);
 
     const extendedChronological = [
       ...baseChronological,
@@ -308,7 +309,8 @@ describe('calculateTrailingATRStop regressions', () => {
 
     const result = await calculateTrailingATRStop('CONST_TR', 100, entryDate, 80, 2.0);
     expect(result).not.toBeNull();
-    expect(result?.trailingStop).toBe(90);
+    // highest high 102.5 - 2.0 x ATR 5 = 92.5
+    expect(result?.trailingStop).toBe(92.5);
     expect(result?.currentATR).toBe(5);
 
     spy.mockRestore();
@@ -330,9 +332,9 @@ describe('calculateTrailingATRStop regressions', () => {
     spy.mockRestore();
   });
 
-  it('default ATR trailing multiplier is 1.5 (tighter trailing for profit lock)', async () => {
-    // Constant-TR bars: TR = 5 at every bar. Default multiplier = 1.5.
-    // Trailing stop = close - 1.5×ATR = 100 - 1.5×5 = 92.5
+  it('default ATR trailing multiplier is 3.0, measured from the highest high', async () => {
+    // Constant-TR bars: TR = 5 at every bar, high = 102.5. Default multiplier = 3.0.
+    // Trailing stop = highestHigh - 3.0xATR = 102.5 - 15 = 87.5
     const constantTrChronological = Array.from({ length: 20 }, (_, idx) => ({
       date: isoDay(idx + 1),
       high: 102.5,
@@ -346,11 +348,10 @@ describe('calculateTrailingATRStop regressions', () => {
     const spy = vi.spyOn(marketData, 'getDailyPrices');
     spy.mockResolvedValueOnce(bars as Awaited<ReturnType<typeof marketData.getDailyPrices>>);
 
-    // No explicit multiplier — uses default (1.5)
+    // No explicit multiplier — uses default (3.0)
     const result = await calculateTrailingATRStop('DEF_TRAIL', 100, entryDate, 80);
     expect(result).not.toBeNull();
-    // 100 - 1.5×5 = 92.5
-    expect(result?.trailingStop).toBe(92.5);
+    expect(result?.trailingStop).toBe(87.5);
 
     spy.mockRestore();
   });

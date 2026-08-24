@@ -19,7 +19,7 @@ interface TrailingStopRec {
   ticker: string;
   currentStop: number;
   trailingStop: number;
-  highestClose: number;
+  highestHigh: number;
   currentATR: number;
   reason: string;
   priceCurrency?: string;
@@ -221,7 +221,7 @@ export default function TrailingStopPanel() {
                 </div>
               </div>
               <div className="text-[10px] text-muted-foreground">
-                Highest close: {formatPrice(rec.highestClose, rec.priceCurrency)}
+                Highest high: {formatPrice(rec.highestHigh, rec.priceCurrency)}
               </div>
             </div>
           ))}

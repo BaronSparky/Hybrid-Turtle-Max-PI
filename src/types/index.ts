@@ -167,10 +167,12 @@ export const SUPER_CLUSTER_CAP = 0.50; // Module 12: Super-Cluster Risk Cap
 export const ATR_VOLATILITY_CAP_ALL = 8; // ATR% cap for Sleep-Well filter
 export const ATR_VOLATILITY_CAP_HIGH_RISK = 7; // Stricter cap for HIGH_RISK
 
-// Initial stop distance: entry minus ATR × this multiplier
-export const ATR_STOP_MULTIPLIER = 1.5;
-// Trailing stop distance: highestClose minus ATR × this multiplier (used by stop-manager)
-export const ATR_TRAILING_MULTIPLIER = 1.5;
+// Initial stop distance: entry minus ATR × this multiplier (Turtle-style 2N)
+export const ATR_STOP_MULTIPLIER = 2.0;
+// Trailing stop distance: highest HIGH minus ATR × this multiplier (used by stop-manager).
+// Chandelier-style 3×ATR. Must stay wider than ATR_STOP_MULTIPLIER, otherwise the
+// trail is tighter than the initial stop on day one and exits every pullback.
+export const ATR_TRAILING_MULTIPLIER = 3.0;
 
 // ---- Snapshot Early-Warning Thresholds ----
 // Looser thresholds used in snapshot rows to flag exposure *before*

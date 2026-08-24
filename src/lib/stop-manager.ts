@@ -83,7 +83,7 @@ export function shouldSyncBrokerStop(
 /**
  * Calculate the recommended stop price for a given protection level
  * For LOCK_1R_TRAIL: max(Entry + 1R, Close − ATR_TRAILING_MULTIPLIER × ATR)
- * (ATR_TRAILING_MULTIPLIER is defined in @/types; currently 1.5×)
+ * (ATR_TRAILING_MULTIPLIER is defined in @/types)
  */
 export function calculateProtectionStop(
   entryPrice: number,
@@ -283,9 +283,10 @@ export async function generateStopRecommendations(
 // ============================================================
 // Trailing ATR Stop — Dynamic stop that ratchets up with price
 // ============================================================
-// Uses ATR_TRAILING_MULTIPLIER × ATR(14) below the highest close since entry
-// (currently 1.5×; defined in @/types). The stop only ever moves UP (monotonic
-// enforcement). This matches the external Python system's trailing stop logic.
+// Uses ATR_TRAILING_MULTIPLIER × ATR(14) below the highest HIGH since entry
+// (defined in @/types). Highs, not closes: the stop rests at the broker as an
+// intraday order, so a level derived from closes exits on intraday noise the
+// close never confirmed. The stop only ever moves UP (monotonic enforcement).
 // ============================================================
 
 /**
@@ -300,7 +301,7 @@ export async function calculateTrailingATRStop(
   atrMultiplier: number = ATR_TRAILING_MULTIPLIER
 ): Promise<{
   trailingStop: number;
-  highestClose: number;
+  highestHigh: number;
   currentATR: number;
   shouldUpdate: boolean;
 } | null> {
@@ -356,7 +357,7 @@ export async function calculateTrailingATRStop(
     const startIdx = Math.max(0, entryIdx - 14);
     const relevantBars = chronological.slice(startIdx);
 
-    let highestClose = entryPrice;
+    let highestHigh = entryPrice;
     let trailingStop = currentStop;
 
     // Walk forward from entry, calculating ATR and trailing stop at each bar
@@ -378,13 +379,13 @@ export async function calculateTrailingATRStop(
       if (trs.length === 0) continue; // Not enough bars for ATR — skip this bar
       const atr = trs.reduce((s, v) => s + v, 0) / trs.length;
 
-      // Track highest close since entry
-      if (bar.close > highestClose) {
-        highestClose = bar.close;
+      // Track highest high since entry
+      if (bar.high > highestHigh) {
+        highestHigh = bar.high;
       }
 
-      // Trailing stop = highestClose - (multiplier × ATR)
-      const candidateStop = highestClose - atrMultiplier * atr;
+      // Trailing stop = highestHigh - (multiplier × ATR)
+      const candidateStop = highestHigh - atrMultiplier * atr;
 
       // Monotonic: only ratchet up
       if (candidateStop > trailingStop) {
@@ -401,14 +402,14 @@ export async function calculateTrailingATRStop(
     const roundedCurrent = Math.round(currentStop * 100) / 100;
 
     // SAFEGUARD: Trailing ATR stops must not be tighter than 1×ATR from
-    // the highest close. When ATR is small relative to price (high-priced stocks),
+    // the highest high. When ATR is small relative to price (high-priced stocks),
     // the formula can produce stops that are too close, triggering false stop-hit alerts.
-    // If the trailing stop would be within 1×currentATR of the highest close,
+    // If the trailing stop would be within 1×currentATR of the highest high,
     // it's too tight — skip the update.
-    if (currentATR > 0 && highestClose - roundedStop < currentATR) {
+    if (currentATR > 0 && highestHigh - roundedStop < currentATR) {
       return {
         trailingStop: roundedCurrent, // keep current
-        highestClose,
+        highestHigh,
         currentATR,
         shouldUpdate: false,
       };
@@ -418,7 +419,7 @@ export async function calculateTrailingATRStop(
 
     return {
       trailingStop: roundedStop,
-      highestClose,
+      highestHigh,
       currentATR,
       shouldUpdate,
     };
@@ -467,7 +468,7 @@ export async function generateTrailingStopRecommendations(
   ticker: string;
   currentStop: number;
   trailingStop: number;
-  highestClose: number;
+  highestHigh: number;
   currentATR: number;
   reason: string;
   priceCurrency: string;
@@ -483,7 +484,7 @@ export async function generateTrailingStopRecommendations(
     ticker: string;
     currentStop: number;
     trailingStop: number;
-    highestClose: number;
+    highestHigh: number;
     currentATR: number;
     reason: string;
     priceCurrency: string;
@@ -521,9 +522,9 @@ export async function generateTrailingStopRecommendations(
         ticker: position.stock.ticker,
         currentStop: position.currentStop,
         trailingStop: result.trailingStop,
-        highestClose: result.highestClose,
+        highestHigh: result.highestHigh,
         currentATR: result.currentATR,
-        reason: `Trailing ATR stop: High ${result.highestClose.toFixed(2)} − ${ATR_TRAILING_MULTIPLIER}×ATR(${result.currentATR.toFixed(2)}) = ${result.trailingStop.toFixed(2)}`,
+        reason: `Trailing ATR stop: High ${result.highestHigh.toFixed(2)} − ${ATR_TRAILING_MULTIPLIER}×ATR(${result.currentATR.toFixed(2)}) = ${result.trailingStop.toFixed(2)}`,
         priceCurrency,
         recommendedLevel,
       });
