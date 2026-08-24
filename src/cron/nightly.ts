@@ -33,6 +33,7 @@ import { decideStopCommit } from '@/lib/nightly-stop-apply';
 import { sendNightlySummary } from '@/lib/telegram';
 import type { NightlyPositionDetail, NightlyStopChange, NightlyReadyCandidate, NightlyTriggerMetCandidate, NightlyLaggardAlert, NightlyClimaxAlert, NightlySwapAlert, NightlyWhipsawAlert, NightlyBreadthAlert, NightlyMomentumAlert, NightlyPyramidAlert, NightlyGapRiskAlert, NightlyBreakoutFailureAlert, NightlyAcceleratorAlert } from '@/lib/telegram';
 import { getBatchQuotes, normalizeBatchPricesToGBP, getDailyPrices, calculateADX, calculateATR, calculateMA, preCacheHistoricalData, getDataFreshness, getMarketRegime } from '@/lib/market-data';
+import { recordRegimeSnapshot } from '@/lib/regime-history';
 import { fetchWithFallback, toPriceRecord } from '@/lib/data-provider';
 import { fetchT212LivePrices } from '@/lib/position-sync';
 import type { DataSourceHealth } from '@/lib/data-provider';
@@ -276,6 +277,22 @@ async function runNightlyProcess() {
     } catch (error) {
       hadFailure = true;
       console.error('  [1] Health check failed:', (error as Error).message);
+    }
+
+    // Step 1b: Record the daily market-regime decision for audit.
+    // RegimeHistory was empty in production, so the Monday briefing's "market
+    // mood" lookup (Step 9) always fell through to a default and there was no
+    // way to review regime behaviour after the fact. Best-effort and
+    // non-blocking — never gates trading.
+    try {
+      const regimeSnapshot = await recordRegimeSnapshot();
+      console.log(
+        `        Regime: ${regimeSnapshot.regime} (day ${regimeSnapshot.consecutive}) — ${regimeSnapshot.reason}`,
+      );
+      log.info('Step 1b: Regime recorded', { ...regimeSnapshot });
+    } catch (error) {
+      // recordRegimeSnapshot already swallows its own errors; this is belt-and-braces.
+      console.error('  [1b] Regime snapshot failed (non-blocking):', (error as Error).message);
     }
 
     // Step 2: Get open positions + fetch live prices

@@ -29,6 +29,50 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-08-18 - pending - RETROACTIVE: stop widening + trail activation gate (captured 2026-08-24)
+
+**This entry was written on 2026-08-24, six days after the fact.** The change was
+made and deployed straight to the Pi without an audit entry and without ever being
+committed to git. It was only discovered when a later session diffed the running
+system against the repo. The code itself is sound and well-commented; what was
+missing was the paper trail. Recording it now so the log matches reality.
+
+- File(s):
+  - `src/types/index.ts`: `ATR_STOP_MULTIPLIER` 1.5 -> 3.0; `ATR_TRAILING_MULTIPLIER`
+    1.5 -> 3.0; new `TRAIL_ACTIVATION_R = 2.0`.
+  - `src/lib/stop-manager.ts` (SACRED): `calculateTrailingATRStop` gained an
+    `initialRisk` / `activationR` profit gate — the trail does not engage until
+    `(highestClose - entryPrice) / initialRisk >= activationR`. Once cleared it
+    stays cleared, because `highestClose` is monotonic.
+  - `prisma/schema.prisma` + `prisma/migrations/20260818140000_add_execution_instrumentation`:
+    added nullable `decisionPrice`, `decisionAt`, `limitPrice`, `brokerSlippagePct`,
+    `entryExtensionPct` to `TradeLog`.
+  - New (uncommitted until now): `scripts/backtest-exit-rules.ts`,
+    `scripts/backtest-entry-signal.ts`, `scripts/verify-stop-sizing.ts` and others.
+- Why (per the in-code rationale, which is unusually good):
+  - Execution cost is a fixed percentage of PRICE while edge is measured in R, so a
+    narrow stop makes R small and lets fixed costs consume the whole edge. At
+    1.5xATR, R is ~5% of price and a 50bps round trip costs 0.10R; at 3.0xATR, R is
+    ~10% of price and the same 50bps costs 0.05R.
+  - Backtested over 11,790 stored signals across 5 years with realistic fills
+    (next-session open, anti-chase ceiling, 50bps): the 1.5x rule returned -0.049R
+    per trade, the 3.0x rule +0.156R. 1.5x breaks even around 35bps; 3.0x stays
+    positive beyond 150bps.
+  - The trail previously ratcheted from day one, cutting winners at +0.2R to +0.5R
+    while losers still paid a full -1R. Gating it at +2R was described as the single
+    largest improvement in the exit backtest.
+  - The instrumentation columns exist because `slippagePct` conflated chase with
+    true broker slippage — a 14.12% "outlier" was chased for a week before turning
+    out to be a EUR/USD currency mismatch on an ADR.
+- Behaviour preserved: monotonic enforcement untouched; position sizing absorbs the
+  wider stop automatically (`riskPerShare = entry - stop`, so cash risk per trade is
+  unchanged and only share count moves); the migration is additive and all-nullable,
+  so no trading history was rewritten.
+- Tests: `src/lib/__tests__/backtest-exit-rules.test.ts` and
+  `backtest-entry-signal.test.ts` exist on the Pi and are captured in this snapshot.
+  They had never been run in CI because they were not in the repo.
+- Author: unknown (pre-existing production change), transcribed by GitHub Copilot.
+
 ### 2026-08-21 - pending - Auto-trade emits heartbeats on silent skip paths + capacity diagnostics
 
 - File(s):

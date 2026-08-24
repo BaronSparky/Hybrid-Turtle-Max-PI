@@ -174,12 +174,13 @@ export async function enrichCandidateOutcomes(
     let bars: PriceBar[];
     try {
       const rawBars = await getDailyPrices(ticker, 'compact');
+      // getDailyPrices returns newest-first; computeForwardMetrics indexes forward by day.
       bars = rawBars.map((b) => ({
         date: b.date,
         close: b.close,
         high: b.high,
         low: b.low,
-      }));
+      })).sort((a, b) => a.date.localeCompare(b.date));
     } catch (e) {
       console.warn(`[CandidateOutcome] Failed to fetch prices for ${ticker}:`, e);
       errors += tickerRows.length;

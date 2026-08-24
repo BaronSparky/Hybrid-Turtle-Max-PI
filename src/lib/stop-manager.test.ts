@@ -29,9 +29,9 @@ describe('stop-manager formulas', () => {
   });
 
   it('uses max(lock floor, trailing ATR) for LOCK_1R_TRAIL stop', () => {
-    // Lock floor = 100 + 1*10 = 110, trailing = 150 - 1.5*5 = 142.5
+    // Lock floor = 100 + 1*10 = 110, trailing = 150 - 3.0*5 = 135
     const stop = calculateProtectionStop(100, 10, 'LOCK_1R_TRAIL', 150, 5);
-    expect(stop).toBe(142.5);
+    expect(stop).toBe(135);
   });
 
   it('recommends breakeven upgrade when +1.5R is reached', () => {
@@ -55,12 +55,12 @@ describe('stop-manager formulas', () => {
     // Entry: 100, risk: 10, current stop: 90 (INITIAL)
     // Price at 130 = 3R → LOCK_1R_TRAIL
     // Lock floor = 100 + 1*10 = 110
-    // Trailing ATR = 130 - 1.5*5 = 122.5
-    // Should pick max(110, 122.5) = 122.5
+    // Trailing ATR = 130 - 3.0*5 = 115
+    // Should pick max(110, 115) = 115
     const rec = calculateStopRecommendation(130, 100, 10, 90, 'INITIAL', 5);
     expect(rec).not.toBeNull();
     expect(rec?.newLevel).toBe('LOCK_1R_TRAIL');
-    expect(rec?.newStop).toBe(122.5);
+    expect(rec?.newStop).toBe(115);
   });
 
   it('falls back to lock floor when ATR is not provided for LOCK_1R_TRAIL', () => {
@@ -76,19 +76,19 @@ describe('stop-manager formulas', () => {
   it('calculateStopRecommendation returns price-based level (not stop-based)', () => {
     // Entry=200, risk=6, currentStop=200 (BREAKEVEN), price=225, ATR=4.5
     // Price-based R = (225-200)/6 = 4.17 → LOCK_1R_TRAIL
-    // Stop = max(200+6, 225-1.5*4.5) = max(206, 218.25) = 218.25
-    // Stop-based R = (218.25-200)/6 = 3.04 → LOCK_1R_TRAIL (same with 1.5x multiplier)
+    // Stop = max(200+6, 225-3.0*4.5) = max(206, 211.5) = 211.5
+    // Stop-based R = (211.5-200)/6 = 1.92 → still LOCK_1R_TRAIL by price
     const rec = calculateStopRecommendation(225, 200, 6, 200, 'BREAKEVEN', 4.5);
     expect(rec).not.toBeNull();
     expect(rec?.newLevel).toBe('LOCK_1R_TRAIL');
-    expect(rec?.newStop).toBe(218.25);
+    expect(rec?.newStop).toBe(211.5);
   });
 
   it('recommendation level should be passed to updateStopLoss to avoid re-derivation mismatch', () => {
     // This test documents the contract: the caller should forward rec.newLevel
     // to updateStopLoss so the DB gets the price-based level, not stop-based.
-    // With ATR_TRAILING_MULTIPLIER=1.5: stop = max(206, 225-6.75) = 218.25
-    // Stop-based R = (218.25-200)/6 = 3.04 → LOCK_1R_TRAIL (matches price-based)
+    // With ATR_TRAILING_MULTIPLIER=3.0: stop = max(206, 225-13.5) = 211.5
+    // Stop-based R = (211.5-200)/6 = 1.92 (price-based level still governs)
     const rec = calculateStopRecommendation(225, 200, 6, 200, 'BREAKEVEN', 4.5);
     expect(rec).not.toBeNull();
     expect(rec!.newLevel).toBe('LOCK_1R_TRAIL');
@@ -330,9 +330,9 @@ describe('calculateTrailingATRStop regressions', () => {
     spy.mockRestore();
   });
 
-  it('default ATR trailing multiplier is 1.5 (tighter trailing for profit lock)', async () => {
-    // Constant-TR bars: TR = 5 at every bar. Default multiplier = 1.5.
-    // Trailing stop = close - 1.5×ATR = 100 - 1.5×5 = 92.5
+  it('default ATR trailing multiplier is 3.0 (survives execution costs)', async () => {
+    // Constant-TR bars: TR = 5 at every bar. Default multiplier = 3.0.
+    // Trailing stop = close - 3.0×ATR = 100 - 3.0×5 = 85
     const constantTrChronological = Array.from({ length: 20 }, (_, idx) => ({
       date: isoDay(idx + 1),
       high: 102.5,
@@ -346,13 +346,75 @@ describe('calculateTrailingATRStop regressions', () => {
     const spy = vi.spyOn(marketData, 'getDailyPrices');
     spy.mockResolvedValueOnce(bars as Awaited<ReturnType<typeof marketData.getDailyPrices>>);
 
-    // No explicit multiplier — uses default (1.5)
+    // No explicit multiplier — uses default (3.0)
     const result = await calculateTrailingATRStop('DEF_TRAIL', 100, entryDate, 80);
     expect(result).not.toBeNull();
-    // 100 - 1.5×5 = 92.5
-    expect(result?.trailingStop).toBe(92.5);
+    // 100 - 3.0×5 = 85
+    expect(result?.trailingStop).toBe(85);
 
     spy.mockRestore();
+  });
+
+  describe('TRAIL_ACTIVATION_R profit gate', () => {
+    // Rising series so the trail would definitely ratchet if it were ungated.
+    // TR = 5 per bar; price climbs 100 -> 130 after entry at 100.
+    const risingBars = () => {
+      const flat = Array.from({ length: 15 }, (_, idx) => ({
+        date: isoDay(idx + 1), high: 102.5, low: 97.5, close: 100,
+      }));
+      const rising = Array.from({ length: 6 }, (_, idx) => ({
+        date: isoDay(16 + idx),
+        high: 102.5 + (idx + 1) * 5,
+        low: 97.5 + (idx + 1) * 5,
+        close: 100 + (idx + 1) * 5,
+      }));
+      return newestFirstFromChronological([...flat, ...rising]);
+    };
+    const gateEntryDate = new Date(`${isoDay(15)}T00:00:00.000Z`);
+
+    it('leaves the stop untouched when profit has not reached the gate', async () => {
+      const s = vi.spyOn(marketData, 'getDailyPrices');
+      s.mockResolvedValueOnce(risingBars() as Awaited<ReturnType<typeof marketData.getDailyPrices>>);
+      // initialRisk 100 => +2R needs close >= 300, which never happens here.
+      const r = await calculateTrailingATRStop('GATED', 100, gateEntryDate, 80, 3.0, 100);
+      expect(r?.shouldUpdate).toBe(false);
+      expect(r?.trailingStop).toBe(80); // original stop preserved
+      s.mockRestore();
+    });
+
+    it('engages the trail once the gate is cleared', async () => {
+      const s = vi.spyOn(marketData, 'getDailyPrices');
+      s.mockResolvedValueOnce(risingBars() as Awaited<ReturnType<typeof marketData.getDailyPrices>>);
+      // initialRisk 10 => +2R needs close >= 120, which the series reaches.
+      const r = await calculateTrailingATRStop('ARMED', 100, gateEntryDate, 80, 3.0, 10);
+      expect(r?.shouldUpdate).toBe(true);
+      expect(r!.trailingStop).toBeGreaterThan(80);
+      s.mockRestore();
+    });
+
+    it('never loosens an existing stop, even when the gate is cleared', async () => {
+      const s = vi.spyOn(marketData, 'getDailyPrices');
+      s.mockResolvedValueOnce(risingBars() as Awaited<ReturnType<typeof marketData.getDailyPrices>>);
+      const r = await calculateTrailingATRStop('RATCHET', 100, gateEntryDate, 125, 3.0, 10);
+      expect(r!.trailingStop).toBeGreaterThanOrEqual(125);
+      s.mockRestore();
+    });
+
+    it('stays ungated when initialRisk is omitted, preserving prior behaviour', async () => {
+      const s = vi.spyOn(marketData, 'getDailyPrices');
+      s.mockResolvedValueOnce(risingBars() as Awaited<ReturnType<typeof marketData.getDailyPrices>>);
+      const r = await calculateTrailingATRStop('UNGATED', 100, gateEntryDate, 80);
+      expect(r?.shouldUpdate).toBe(true);
+      s.mockRestore();
+    });
+
+    it('ignores a non-positive initialRisk rather than blocking the trail', async () => {
+      const s = vi.spyOn(marketData, 'getDailyPrices');
+      s.mockResolvedValueOnce(risingBars() as Awaited<ReturnType<typeof marketData.getDailyPrices>>);
+      const r = await calculateTrailingATRStop('BADRISK', 100, gateEntryDate, 80, 3.0, 0);
+      expect(r?.shouldUpdate).toBe(true);
+      s.mockRestore();
+    });
   });
 
   it('rejects zero atrMultiplier', async () => {

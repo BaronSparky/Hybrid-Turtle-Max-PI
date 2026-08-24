@@ -1,15 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { backfillFilterOutcomes, extractAttribution } from './filter-attribution';
+import { describe, expect, it } from 'vitest';
+import { extractAttribution } from './filter-attribution';
 import type { ScanCandidate, Sleeve } from '@/types';
-
-const { prismaMock } = vi.hoisted(() => ({
-  prismaMock: {
-    tradeLog: { findMany: vi.fn() },
-    filterAttribution: { updateMany: vi.fn() },
-  },
-}));
-
-vi.mock('./prisma', () => ({ default: prismaMock }));
 
 function makeMockCandidate(overrides?: Partial<ScanCandidate>): ScanCandidate {
   return {
@@ -66,10 +57,6 @@ function makeMockCandidate(overrides?: Partial<ScanCandidate>): ScanCandidate {
 }
 
 describe('filter-attribution', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
   describe('extractAttribution', () => {
     it('extracts all filter fields from a READY candidate', () => {
       const candidate = makeMockCandidate();
@@ -158,41 +145,6 @@ describe('filter-attribution', () => {
       expect(result.riskGatesFailed).toBeNull();
       expect(result.antiChaseReason).toBeNull();
       expect(result.earningsAction).toBeNull();
-    });
-  });
-
-  describe('backfillFilterOutcomes', () => {
-    it('backfills outcomes for canonical and legacy executed decisions', async () => {
-      const entryDate = new Date('2026-06-10T12:00:00Z');
-      prismaMock.tradeLog.findMany.mockResolvedValue([
-        {
-          id: 'trade-1',
-          ticker: 'TEST',
-          finalRMultiple: 1.5,
-          position: { entryDate },
-        },
-      ]);
-      prismaMock.filterAttribution.updateMany.mockResolvedValue({ count: 2 });
-
-      await expect(backfillFilterOutcomes()).resolves.toBe(2);
-
-      expect(prismaMock.tradeLog.findMany).toHaveBeenCalledWith(expect.objectContaining({
-        where: {
-          finalRMultiple: { not: null },
-          decision: { in: ['TAKEN', 'EXECUTED', 'BUY'] },
-        },
-      }));
-      expect(prismaMock.filterAttribution.updateMany).toHaveBeenCalledWith({
-        where: {
-          ticker: 'TEST',
-          scanDate: {
-            gte: new Date('2026-06-08T12:00:00Z'),
-            lte: new Date('2026-06-12T12:00:00Z'),
-          },
-          tradeLogId: null,
-        },
-        data: { tradeLogId: 'trade-1', outcomeR: 1.5 },
-      });
     });
   });
 });

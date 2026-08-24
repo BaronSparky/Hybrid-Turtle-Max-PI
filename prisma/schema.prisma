@@ -289,6 +289,26 @@ model TradeLog {
   plannedEntry       Float?
   actualFill         Float?
   slippagePct        Float?
+  // ── Execution instrumentation (2026-08-18) ──
+  // `slippagePct` above measures fill-vs-TRIGGER, which conflates two very
+  // different things: how far price ran between the scan and the decision
+  // (chase), and how badly the broker filled against the price we actually saw
+  // (true slippage). That conflation caused a 14.12% "slippage outlier" to be
+  // chased for a week before it turned out to be a EUR/USD currency mismatch.
+  // These fields decompose it. All nullable: rows written before this existed
+  // simply carry nulls.
+  //   entryExtensionPct = (decisionPrice - plannedEntry) / plannedEntry  → chase
+  //   brokerSlippagePct = (actualFill - decisionPrice) / decisionPrice   → execution
+  /** Live revalidated quote at the moment the trade decision was made. */
+  decisionPrice      Float?
+  /** When that decision quote was captured. */
+  decisionAt         DateTime?
+  /** Limit price submitted to the broker (the bounded no-chase ceiling). */
+  limitPrice         Float?
+  /** True execution slippage: fill vs the price we decided on. */
+  brokerSlippagePct  Float?
+  /** Chase component: decision price vs the planned breakout trigger. */
+  entryExtensionPct  Float?
   fillTime           DateTime?
   exitPrice          Float?
   exitReason         String?

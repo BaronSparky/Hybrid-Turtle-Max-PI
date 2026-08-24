@@ -167,10 +167,30 @@ export const SUPER_CLUSTER_CAP = 0.50; // Module 12: Super-Cluster Risk Cap
 export const ATR_VOLATILITY_CAP_ALL = 8; // ATR% cap for Sleep-Well filter
 export const ATR_VOLATILITY_CAP_HIGH_RISK = 7; // Stricter cap for HIGH_RISK
 
-// Initial stop distance: entry minus ATR × this multiplier
-export const ATR_STOP_MULTIPLIER = 1.5;
-// Trailing stop distance: highestClose minus ATR × this multiplier (used by stop-manager)
-export const ATR_TRAILING_MULTIPLIER = 1.5;
+// Initial stop distance: entry minus ATR × this multiplier.
+//
+// Widened 1.5 → 3.0 (2026-08-18) on backtest evidence over 11,790 stored
+// signals across 5 years. Execution cost is a fixed % of PRICE while edge is
+// measured in R, so a narrow stop makes R small and lets fixed costs consume
+// the whole edge: at 1.5×ATR, R is ~5% of price and a 50bps round trip costs
+// 0.10R; at 3.0×ATR, R is ~10% of price and the same 50bps costs 0.05R.
+// Modelled with realistic fills (next-session open, anti-chase ceiling, 50bps)
+// the 1.5× rule returned -0.049R per trade while 3.0× returned +0.156R. The
+// 1.5× rule breaks even at roughly 35bps; the 3.0× rule stays positive beyond
+// 150bps. See scripts/backtest-exit-rules.ts.
+//
+// Position sizing absorbs this automatically: position-sizer.ts derives shares
+// from riskPerShare = entry - stop, so doubling the stop distance halves the
+// share count and leaves cash risk per trade unchanged.
+export const ATR_STOP_MULTIPLIER = 3.0;
+// Trailing stop distance: highestClose minus ATR × this multiplier (used by stop-manager).
+// Widened alongside the initial stop for the same reason.
+export const ATR_TRAILING_MULTIPLIER = 3.0;
+// Profit, in R, that a position must reach before the trailing ATR stop engages.
+// Previously the trail ratcheted from day one, which cut winners at +0.2R to
+// +0.5R while losers still paid a full -1R. Gating it at +2R was the single
+// largest improvement in the exit backtest.
+export const TRAIL_ACTIVATION_R = 2.0;
 
 // ---- Snapshot Early-Warning Thresholds ----
 // Looser thresholds used in snapshot rows to flag exposure *before*

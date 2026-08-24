@@ -14,6 +14,7 @@ import type { HealthStatus, HealthCheckResult, RiskProfileType } from '@/types';
 import { HEALTH_CHECK_ITEMS, RISK_PROFILES, SLEEVE_CAPS, CLUSTER_CAP, SECTOR_CAP, getProfileCaps } from '@/types';
 import { getBatchPrices, normalizeBatchPricesToGBP } from '@/lib/market-data';
 import { looksLikeValidT212Ticker } from '@/lib/t212-ticker-validator';
+import { looksLikeValidYahooTicker } from '@/lib/ticker-maps';
 import prisma from './prisma';
 
 /** Shape of a position as loaded by the health-check Prisma query. */
@@ -112,13 +113,13 @@ export async function runHealthCheck(userId: string): Promise<HealthCheckReport>
   results.push(checkConfigCoherence(user.riskProfile as RiskProfileType));
 
   // ---- G1: Sleeve Limits ----
-  results.push(checkSleeveLimits(user.positions, user.equity));
+  results.push(checkSleeveLimits(user.positions, user.equity, livePrices, gbpPrices));
 
   // ---- G2: Cluster Concentration ----
-  results.push(checkClusterConcentration(user.positions, user.equity, user.riskProfile as RiskProfileType));
+  results.push(checkClusterConcentration(user.positions, user.equity, user.riskProfile as RiskProfileType, livePrices, gbpPrices));
 
   // ---- G3: Sector Concentration ----
-  results.push(checkSectorConcentration(user.positions, user.equity, user.riskProfile as RiskProfileType));
+  results.push(checkSectorConcentration(user.positions, user.equity, user.riskProfile as RiskProfileType, livePrices, gbpPrices));
 
   // ---- H1: Heartbeat Recent ----
   results.push(await checkHeartbeat());
@@ -378,26 +379,11 @@ export function tallyInvalidYahooTickerRows(
 }
 
 /**
- * Structural check for Yahoo Finance symbols. Mirrors the suffix list
- * used by `src/lib/ticker-maps.ts:toYahooTicker` and `prisma/seed.ts:findRegion`.
- *
- * Accepts:
- *   - Bare alphanumeric (1–6 chars): AAPL, MSFT, BRK
- *   - Bare with hyphen segment: BRK-B, NOVO-B
- *   - Exchange-suffixed: AZN.L, SAP.DE, MC.PA, etc.
- *
- * Rejects: empty, whitespace, lowercase-only, embedded `_EQ`, etc.
+ * Structural check for Yahoo Finance symbols lives in `ticker-maps.ts` (the
+ * canonical, CLI-safe home for ticker logic) so scripts can reuse it without
+ * pulling in market-data.ts. Re-exported here for existing callers.
  */
-function looksLikeValidYahooTicker(value: string): boolean {
-  if (!value) return false;
-  // Reject T212-style identifiers (the most common copy-paste mistake).
-  if (/_EQ$/.test(value)) return false;
-  // Strip a trailing `.SUFFIX` if it matches a known Yahoo exchange.
-  const known = /\.(L|DE|PA|MI|MC|AS|CO|ST|HE|SW|AX|TO|V|HK|T|KS|TW|SA|SI|MX|JK|BO|NS)$/;
-  const base = value.replace(known, '');
-  // Bare base must be 1–6 chars of [A-Z0-9-].
-  return /^[A-Z0-9]([A-Z0-9-]{0,5})$/.test(base);
-}
+export { looksLikeValidYahooTicker };
 
 /**
  * A4 — Open Position Uniqueness.
@@ -614,12 +600,55 @@ export function checkConfigCoherence(riskProfile: RiskProfileType): HealthCheckR
   return { id: 'F', label: 'Config Coherence', category: 'Logic', status: 'GREEN', message: `Config is coherent for ${profile.name} profile` };
 }
 
-export function checkSleeveLimits(positions: HealthCheckPosition[], equity: number): HealthCheckResult {
+/**
+ * Convert a position's local-currency amount to GBP.
+ *
+ * G1/G2/G3 compare position values against GBP equity, but `entryPrice` is in
+ * the instrument's own currency. Summing raw local values against a GBP
+ * denominator overstates USD positions by ~33% and a GBX (`.L`) position by
+ * 100x — a single UK holding would breach every sleeve, cluster and sector cap
+ * the moment it opened.
+ *
+ * The ratio is derived from the live price pair the same way `checkOpenRiskCap`
+ * converts `currentStop` (see the fxRatio there), so all allocation checks agree
+ * on one conversion.
+ *
+ * FAILS SAFE: when FX cannot be determined the ratio is 1, which reproduces the
+ * previous, more conservative behaviour rather than silently loosening a cap.
+ */
+export function gbpConversionRatio(
+  p: HealthCheckPosition,
+  livePrices: Record<string, number> = {},
+  gbpPrices: Record<string, number> = {},
+): number {
+  const ticker = p.stock?.ticker;
+  if (!ticker) return 1;
+  const raw = livePrices[ticker] ?? p.entryPrice;
+  const gbp = gbpPrices[ticker];
+  if (!(raw > 0) || gbp === undefined || !(gbp > 0)) return 1;
+  return gbp / raw;
+}
+
+/** Position value in GBP, using cost basis converted at the live FX ratio. */
+export function positionValueGbp(
+  p: HealthCheckPosition,
+  livePrices: Record<string, number> = {},
+  gbpPrices: Record<string, number> = {},
+): number {
+  return p.entryPrice * p.shares * gbpConversionRatio(p, livePrices, gbpPrices);
+}
+
+export function checkSleeveLimits(
+  positions: HealthCheckPosition[],
+  equity: number,
+  livePrices: Record<string, number> = {},
+  gbpPrices: Record<string, number> = {},
+): HealthCheckResult {
   if (positions.length === 0) {
     return { id: 'G1', label: 'Sleeve Limits', category: 'Allocation', status: 'GREEN', message: 'No open positions' };
   }
 
-  const totalValue = positions.reduce((sum, p) => sum + (p.entryPrice * p.shares), 0);
+  const totalValue = positions.reduce((sum, p) => sum + positionValueGbp(p, livePrices, gbpPrices), 0);
   if (totalValue <= 0) {
     return { id: 'G1', label: 'Sleeve Limits', category: 'Allocation', status: 'GREEN', message: 'No portfolio value' };
   }
@@ -627,7 +656,7 @@ export function checkSleeveLimits(positions: HealthCheckPosition[], equity: numb
   const sleeveValues: Record<string, number> = {};
   for (const p of positions) {
     const sleeve = p.stock?.sleeve || 'CORE';
-    sleeveValues[sleeve] = (sleeveValues[sleeve] || 0) + (p.entryPrice * p.shares);
+    sleeveValues[sleeve] = (sleeveValues[sleeve] || 0) + positionValueGbp(p, livePrices, gbpPrices);
   }
 
   // With fewer than 2 distinct sleeves, concentration is expected
@@ -656,12 +685,18 @@ export function checkSleeveLimits(positions: HealthCheckPosition[], equity: numb
   return { id: 'G1', label: 'Sleeve Limits', category: 'Allocation', status: 'GREEN', message: 'Sleeve allocations within limits' };
 }
 
-function checkClusterConcentration(positions: HealthCheckPosition[], equity: number, riskProfile: RiskProfileType): HealthCheckResult {
+function checkClusterConcentration(
+  positions: HealthCheckPosition[],
+  equity: number,
+  riskProfile: RiskProfileType,
+  livePrices: Record<string, number> = {},
+  gbpPrices: Record<string, number> = {},
+): HealthCheckResult {
   if (positions.length === 0) {
     return { id: 'G2', label: 'Cluster Concentration', category: 'Allocation', status: 'GREEN', message: 'No open positions' };
   }
 
-  const totalValue = positions.reduce((sum, p) => sum + (p.entryPrice * p.shares), 0);
+  const totalValue = positions.reduce((sum, p) => sum + positionValueGbp(p, livePrices, gbpPrices), 0);
   if (totalValue <= 0) {
     return { id: 'G2', label: 'Cluster Concentration', category: 'Allocation', status: 'GREEN', message: 'No portfolio value' };
   }
@@ -671,7 +706,7 @@ function checkClusterConcentration(positions: HealthCheckPosition[], equity: num
   const clusterValues: Record<string, number> = {};
   for (const p of positions) {
     const cluster = p.stock?.cluster || 'General';
-    clusterValues[cluster] = (clusterValues[cluster] || 0) + (p.entryPrice * p.shares);
+    clusterValues[cluster] = (clusterValues[cluster] || 0) + positionValueGbp(p, livePrices, gbpPrices);
   }
 
   // With fewer than 2 distinct clusters, concentration is expected
@@ -695,12 +730,18 @@ function checkClusterConcentration(positions: HealthCheckPosition[], equity: num
   return { id: 'G2', label: 'Cluster Concentration', category: 'Allocation', status: 'GREEN', message: `Cluster concentrations within ${(caps.clusterCap * 100).toFixed(0)}% cap` };
 }
 
-function checkSectorConcentration(positions: HealthCheckPosition[], equity: number, riskProfile: RiskProfileType): HealthCheckResult {
+function checkSectorConcentration(
+  positions: HealthCheckPosition[],
+  equity: number,
+  riskProfile: RiskProfileType,
+  livePrices: Record<string, number> = {},
+  gbpPrices: Record<string, number> = {},
+): HealthCheckResult {
   if (positions.length === 0) {
     return { id: 'G3', label: 'Sector Concentration', category: 'Allocation', status: 'GREEN', message: 'No open positions' };
   }
 
-  const totalValue = positions.reduce((sum, p) => sum + (p.entryPrice * p.shares), 0);
+  const totalValue = positions.reduce((sum, p) => sum + positionValueGbp(p, livePrices, gbpPrices), 0);
   if (totalValue <= 0) {
     return { id: 'G3', label: 'Sector Concentration', category: 'Allocation', status: 'GREEN', message: 'No portfolio value' };
   }
@@ -710,7 +751,7 @@ function checkSectorConcentration(positions: HealthCheckPosition[], equity: numb
   const sectorValues: Record<string, number> = {};
   for (const p of positions) {
     const sector = p.stock?.sector || 'Unknown';
-    sectorValues[sector] = (sectorValues[sector] || 0) + (p.entryPrice * p.shares);
+    sectorValues[sector] = (sectorValues[sector] || 0) + positionValueGbp(p, livePrices, gbpPrices);
   }
 
   // With fewer than 2 distinct sectors, concentration is expected
