@@ -1031,7 +1031,30 @@ function computeDayRegime(
   return 'SIDEWAYS';
 }
 
-export async function getMarketRegime(): Promise<'BULLISH' | 'SIDEWAYS' | 'BEARISH'> {
+/** Regime verdict plus the inputs that produced it.
+ *  Exposed so the decision can be persisted to RegimeHistory for audit without
+ *  giving market-data.ts a Prisma dependency (see src/lib/regime-history.ts).
+ *  `reason` explains SIDEWAYS fallbacks, which are otherwise indistinguishable
+ *  from a genuine sideways read. */
+export interface MarketRegimeDetail {
+  regime: 'BULLISH' | 'SIDEWAYS' | 'BEARISH';
+  spyPrice: number | null;
+  spyMa200: number | null;
+  vwrlPrice: number | null;
+  vwrlMa200: number | null;
+  /** Raw per-day regimes, most recent first (before the stability rule). */
+  dailyRegimes: ('BULLISH' | 'SIDEWAYS' | 'BEARISH')[];
+  /** False when the 3-day stability rule downgraded the verdict to SIDEWAYS. */
+  stable: boolean;
+  reason: string;
+}
+
+export async function getMarketRegimeDetailed(): Promise<MarketRegimeDetail> {
+  const empty = (regime: 'SIDEWAYS', reason: string): MarketRegimeDetail => ({
+    regime, spyPrice: null, spyMa200: null, vwrlPrice: null, vwrlMa200: null,
+    dailyRegimes: [], stable: false, reason,
+  });
+
   try {
     // Fetch full history for both benchmarks in parallel
     const [spyData, vwrlData] = await Promise.all([
@@ -1039,7 +1062,7 @@ export async function getMarketRegime(): Promise<'BULLISH' | 'SIDEWAYS' | 'BEARI
       getDailyPrices('VWRL.L', 'full'),
     ]);
 
-    if (spyData.length < 200) return 'SIDEWAYS';
+    if (spyData.length < 200) return empty('SIDEWAYS', `Insufficient SPY history (${spyData.length} bars, need 200)`);
     // If VWRL data is unavailable, fall back to SPY-only with CHOP band
     const hasVwrl = vwrlData.length >= 200;
 
@@ -1071,23 +1094,38 @@ export async function getMarketRegime(): Promise<'BULLISH' | 'SIDEWAYS' | 'BEARI
       }
     }
 
+    const base = {
+      spyPrice: spyData[0]?.close ?? null,
+      spyMa200,
+      vwrlPrice: hasVwrl ? (vwrlData[0]?.close ?? null) : null,
+      vwrlMa200: hasVwrl ? vwrlMa200 : null,
+      dailyRegimes: regimes,
+    };
+
     // Today's raw regime
     const todayRegime = regimes[0] ?? 'SIDEWAYS';
 
     // Stability: all 3 days must show the same regime
     if (regimes.length >= STABILITY_DAYS) {
       const allSame = regimes.every((r) => r === todayRegime);
-      if (allSame) return todayRegime;
+      if (allSame) {
+        return { ...base, regime: todayRegime, stable: true, reason: `3-day stable ${todayRegime}` };
+      }
       // Not stable — force SIDEWAYS (spec: "needs 3 for confirmation")
-      return 'SIDEWAYS';
+      return { ...base, regime: 'SIDEWAYS', stable: false, reason: `Unstable (${regimes.join('/')}) — forced SIDEWAYS` };
     }
 
     // Fewer than 3 days of data — conservative fallback
-    return 'SIDEWAYS';
-  } catch {
-    return 'SIDEWAYS';
+    return { ...base, regime: 'SIDEWAYS', stable: false, reason: `Only ${regimes.length} day(s) of data — forced SIDEWAYS` };
+  } catch (err) {
+    return empty('SIDEWAYS', `Regime computation failed: ${(err as Error).message}`);
   }
 }
+
+export async function getMarketRegime(): Promise<'BULLISH' | 'SIDEWAYS' | 'BEARISH'> {
+  return (await getMarketRegimeDetailed()).regime;
+}
+
 
 // ── Quick single-price fetch ──
 export async function getQuickPrice(ticker: string): Promise<number | null> {

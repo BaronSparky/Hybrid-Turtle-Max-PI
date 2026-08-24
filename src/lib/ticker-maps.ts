@@ -24,6 +24,20 @@ interface TickerEntry {
 /**
  * All non-US tickers that need exchange suffix mapping.
  * This is the canonical list — all other maps are derived from it.
+ *
+ * DELIBERATELY ABSENT — ADR rows that must resolve to their US listing:
+ *   ASML, NVO, RIO
+ * These Stock rows execute on T212 as ASML_US_EQ / NVO_US_EQ / RIO_US_EQ, which
+ * T212 reports in USD. Mapping them to their home listings (ASML.AS/EUR,
+ * NOVO-B.CO/DKK, RIO.L/GBX) made the scan price the breakout trigger, the ATR
+ * and the no-chase ceiling in one currency while the fill, stop and P&L landed
+ * in another. That produced the ASML 2026-06-30 trade: a EUR trigger of 1720.05
+ * against a USD fill of 1963.00, logged as 14.12% slippage that never happened,
+ * a position value overstated by 14.2%, and a stop set from a EUR-scale ATR that
+ * was ~12% too tight in USD terms (stopped out at -1.00R within 28 hours).
+ * Leaving them unmapped resolves each to its bare US symbol, which matches the
+ * execution line. The separate UK listing is a distinct Stock row ('RIO.L' →
+ * RIO_UK_EQ) and is unaffected: it passes through this map untouched.
  */
 const INTERNATIONAL_TICKERS: readonly TickerEntry[] = [
   // UK / LSE (GBP / GBX)
@@ -40,7 +54,6 @@ const INTERNATIONAL_TICKERS: readonly TickerEntry[] = [
   { db: 'NG',    yahoo: 'NG.L',    eodhd: 'NG.LSE' },
   { db: 'RBOT',  yahoo: 'RBOT.L',  eodhd: 'RBOT.LSE' },
   { db: 'REL',   yahoo: 'REL.L',   eodhd: 'REL.LSE' },
-  { db: 'RIO',   yahoo: 'RIO.L',   eodhd: 'RIO.LSE' },
   { db: 'SGLN',  yahoo: 'SGLN.L',  eodhd: 'SGLN.LSE' },
   { db: 'SHEL',  yahoo: 'SHEL.L',  eodhd: 'SHEL.LSE' },
   { db: 'SSE',   yahoo: 'SSE.L',   eodhd: 'SSE.LSE' },
@@ -56,7 +69,6 @@ const INTERNATIONAL_TICKERS: readonly TickerEntry[] = [
   { db: 'IFX',   yahoo: 'IFX.DE',  eodhd: 'IFX.XETRA' },
   { db: 'HLAG',  yahoo: 'HLAG.DE', eodhd: 'HLAG.XETRA' },
   // Netherlands / Euronext Amsterdam (EUR)
-  { db: 'ASML',  yahoo: 'ASML.AS', eodhd: 'ASML.AS' },
   { db: 'MT',    yahoo: 'MT.AS',   eodhd: 'MT.AS' },
   // France / Euronext Paris (EUR)
   { db: 'MC',    yahoo: 'MC.PA',   eodhd: 'MC.PA' },
@@ -66,8 +78,6 @@ const INTERNATIONAL_TICKERS: readonly TickerEntry[] = [
   // Switzerland / SIX (CHF)
   { db: 'NOVN',  yahoo: 'NOVN.SW', eodhd: 'NOVN.SW' },
   { db: 'ROG',   yahoo: 'ROG.SW',  eodhd: 'ROG.SW' },
-  // Denmark / Copenhagen (DKK)
-  { db: 'NVO',   yahoo: 'NOVO-B.CO', eodhd: 'NOVO-B.CO' },
   // Italy / Milan (EUR)
   { db: 'UCG',   yahoo: 'UCG.MI',  eodhd: 'UCG.MI' },
   // Ticker renames (same symbol on both providers)
@@ -95,6 +105,29 @@ export function toYahooTicker(ticker: string, yahooTickerOverride?: string | nul
     return ticker.slice(0, -1) + '.L';
   }
   return ticker;
+}
+
+/**
+ * Structural check for Yahoo Finance symbols. Lives here rather than in
+ * health-check.ts so CLI scripts can use it: health-check.ts transitively
+ * imports market-data.ts, which starts a network pre-cache on import.
+ *
+ * Accepts:
+ *   - Bare alphanumeric (1–6 chars): AAPL, MSFT, BRK
+ *   - Bare with hyphen segment: BRK-B, NOVO-B
+ *   - Exchange-suffixed: AZN.L, SAP.DE, MC.PA, etc.
+ *
+ * Rejects: empty, whitespace, lowercase-only, embedded `_EQ`, etc.
+ */
+export function looksLikeValidYahooTicker(value: string): boolean {
+  if (!value) return false;
+  // Reject T212-style identifiers (the most common copy-paste mistake).
+  if (/_EQ$/.test(value)) return false;
+  // Strip a trailing `.SUFFIX` if it matches a known Yahoo exchange.
+  const known = /\.(L|DE|PA|MI|MC|AS|CO|ST|HE|SW|AX|TO|V|HK|T|KS|TW|SA|SI|MX|JK|BO|NS)$/;
+  const base = value.replace(known, '');
+  // Bare base must be 1–6 chars of [A-Z0-9-].
+  return /^[A-Z0-9]([A-Z0-9-]{0,5})$/.test(base);
 }
 
 /**

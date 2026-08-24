@@ -29,6 +29,57 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-08-24 - pending - Reverse-sync: adopt the live Pi's stop logic into main
+
+Main is being brought into line with what production has actually been running
+since 2026-08-18. `stop-manager.ts` and `types/index.ts` here are taken verbatim
+from the Pi, not authored fresh. This is the retroactive audit entry that the
+original change never received.
+
+- File(s):
+  - `src/types/index.ts`: `ATR_STOP_MULTIPLIER` 1.5 -> 3.0,
+    `ATR_TRAILING_MULTIPLIER` 1.5 -> 3.0, new `TRAIL_ACTIVATION_R = 2.0`.
+  - `src/lib/stop-manager.ts` (SACRED): `calculateTrailingATRStop` takes
+    `initialRisk` / `activationR` and holds the trail back until
+    `(highestClose - entryPrice) / initialRisk >= activationR`. Once cleared it
+    stays cleared, because `highestClose` is monotonic.
+  - `prisma/schema.prisma` + `prisma/migrations/20260818140000_add_execution_instrumentation`:
+    nullable `decisionPrice`, `decisionAt`, `limitPrice`, `brokerSlippagePct`,
+    `entryExtensionPct` on `TradeLog`.
+  - Also adopted: `nightly.ts`, `health-check.ts`, `market-data.ts`,
+    `ticker-maps.ts`, `regime-history.ts`, and 14 previously-uncommitted files
+    including `scripts/backtest-exit-rules.ts`.
+- Why (production's own rationale, preserved from the in-code comments):
+  - Execution cost is a fixed percentage of PRICE while edge is measured in R, so
+    a narrow stop makes R small and lets fixed costs consume the edge. At 1.5xATR,
+    R is ~5% of price and a 50bps round trip costs 0.10R; at 3.0xATR, R is ~10% and
+    the same 50bps costs 0.05R.
+  - Backtested over 11,790 stored signals across 5 years with realistic fills:
+    1.5x returned -0.049R per trade, 3.0x returned +0.156R. 1.5x breaks even near
+    35bps; 3.0x stays positive beyond 150bps.
+  - The trail previously ratcheted from day one, cutting winners at +0.2R to +0.5R
+    while losers still paid a full -1R. Gating at +2R was the single largest
+    improvement in that backtest.
+  - `slippagePct` conflated chase with true broker slippage; a 14.12% "outlier"
+    was investigated for a week before proving to be a EUR/USD mismatch on an ADR.
+- Behaviour preserved:
+  - No behaviour change in production — production already runs exactly this. The
+    change is to the repo, which was stale.
+  - Monotonic enforcement untouched; the trail still only ratchets up.
+  - Position sizing absorbs the wider stop automatically (`riskPerShare =
+    entry - stop`), so cash risk per trade is unchanged and only share count moves.
+  - The migration is additive and all-nullable; no trading history is rewritten.
+  - Repo-side fixes that production lacks were deliberately NOT overwritten:
+    `filter-attribution.ts` / `score-tracker.ts` `'TAKEN'` matching,
+    `position-sync.ts` broker-fill timestamps, `candidate-outcome-enrichment.ts`
+    bar ordering. A blind merge was avoided because 9d57334 is an ancestor of the
+    merge base and would have been reverted.
+- Tests: `npx tsc --noEmit` clean; `npx vitest run` 1857/1858 pass, the single
+  failure being the pre-existing `withRetry` 5000ms timeout. Count rose from 1789
+  because production's five test files had never been in CI.
+- Author: original change unknown (pre-existing production work); transcribed and
+  reconciled by GitHub Copilot (agent), on user instruction.
+
 ### 2026-08-24 - 31e8346 (REVERTED) - Stop widening to 2xATR / trail-from-high - withdrawn before deployment
 
 Recording a change that was committed and then reverted the same day, so the
