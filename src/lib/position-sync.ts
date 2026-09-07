@@ -29,6 +29,7 @@ import { logEVRecord } from '@/lib/ev-tracker';
 import { persistCache, rehydrateCache } from '@/lib/cache-persistence';
 import { CACHE_KEYS } from '@/lib/cache-keys';
 import { recordPriceSnapshots } from '@/lib/price-snapshot';
+import { brokerHoldingSchema, parseBrokerHolding, type BrokerHolding, type HoldingPurchase } from '@/lib/holding-accounting';
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -57,9 +58,12 @@ export function shouldFetchOrderHistoryForSync(options: {
 interface T212PriceEntry {
   price: number;
   updatedAt: number; // epoch ms
+  holdings?: BrokerHolding[];
+  accountingOnly?: boolean;
 }
 
 const t212PriceCache = new Map<string, T212PriceEntry>();
+const archivedT212PriceEntries = new Map<string, T212PriceEntry>();
 let t212PriceCacheAge = 0; // epoch ms of last T212 price fetch
 const T212_PRICE_TTL = 60_000; // 60 seconds — balanced between freshness and T212 rate limits (1 req/1s)
 
@@ -168,11 +172,16 @@ export function getT212ApiStats(): { callsLastHour: number; lastCallAt: number |
 }
 
 /** Update the T212 price cache from a sync or live fetch. */
-export function updateT212PriceCache(prices: Map<string, number>): void {
+export function updateT212PriceCache(prices: Map<string, number>, holdings?: Map<string, BrokerHolding[]>): void {
   const now = Date.now();
   for (const [ticker, price] of prices) {
     if (price > 0) {
-      t212PriceCache.set(ticker, { price, updatedAt: now });
+      const previous = t212PriceCache.get(ticker)?.holdings ?? archivedT212PriceEntries.get(ticker)?.holdings ?? [];
+      t212PriceCache.set(ticker, {
+        price, updatedAt: now,
+        holdings: [...previous, ...(holdings?.get(ticker) ?? [])],
+      });
+      archivedT212PriceEntries.delete(ticker);
     }
   }
   t212PriceCacheAge = now;
@@ -180,6 +189,7 @@ export function updateT212PriceCache(prices: Map<string, number>): void {
   // Persist to disk (fire-and-forget)
   if (prices.size > 0) {
     const diskObj: Record<string, T212PriceEntry> = {};
+    archivedT212PriceEntries.forEach((value, ticker) => { diskObj[ticker] = value; });
     t212PriceCache.forEach((v, k) => { diskObj[k] = v; });
     persistCache(CACHE_KEYS.T212_PRICES, diskObj).catch((err) => {
       console.warn('[position-sync] Failed to persist T212 price cache:', (err as Error).message);
@@ -199,11 +209,20 @@ export function updateT212PriceCache(prices: Map<string, number>): void {
 export async function rehydrateT212PriceCache(): Promise<boolean> {
   if (t212PriceCache.size > 0) return true; // Already warm
   try {
-    const persisted = await rehydrateCache<Record<string, T212PriceEntry>>(CACHE_KEYS.T212_PRICES);
+    const persisted = await rehydrateCache<Record<string, T212PriceEntry>>(CACHE_KEYS.T212_PRICES, { allowExpired: true });
     if (persisted && persisted.data) {
       let count = 0;
       for (const [ticker, entry] of Object.entries(persisted.data)) {
         if (entry && typeof entry.price === 'number' && entry.price > 0) {
+          entry.holdings = (Array.isArray(entry.holdings) ? entry.holdings : []).flatMap((holding) => {
+            const parsed = brokerHoldingSchema.safeParse(holding);
+            return parsed.success ? [parsed.data] : [];
+          });
+          if (persisted.age > CACHE_KEYS.T212_PRICES.ttlMs || entry.accountingOnly) {
+            entry.accountingOnly = true;
+            if (entry.holdings.length > 0) archivedT212PriceEntries.set(ticker, entry);
+            continue;
+          }
           t212PriceCache.set(ticker, entry);
           count++;
         }
@@ -234,6 +253,22 @@ export function getT212Prices(tickers: string[]): Record<string, T212PriceEntry>
     if (entry) result[t] = entry;
   }
   return result;
+}
+
+export function getT212HoldingSnapshots(userId: string): BrokerHolding[] {
+  return [...t212PriceCache.values(), ...archivedT212PriceEntries.values()].flatMap((entry) => entry.holdings ?? [])
+    .filter((holding) => holding.userId === userId);
+}
+
+export function updateT212HoldingPurchase(holding: BrokerHolding, purchase: HoldingPurchase | null, checkedAt: string): void {
+  const current = getT212HoldingSnapshots(holding.userId).find((candidate) =>
+    candidate.accountType === holding.accountType && candidate.ticker === holding.ticker &&
+    candidate.openedAt === holding.openedAt && candidate.shares === holding.shares &&
+    candidate.costBasisGbp === holding.costBasisGbp);
+  if (current) {
+    current.purchase = purchase;
+    current.purchaseCheckedAt = checkedAt;
+  }
 }
 
 /**
@@ -314,6 +349,21 @@ async function fetchT212LivePricesInner(userId: string): Promise<Record<string, 
 
     // Fetch accounts SEQUENTIALLY with delay to avoid T212 rate limits (1 req/1s per account)
     const allPositions: T212Position[] = [];
+    const displayHoldings = new Map<string, BrokerHolding[]>();
+    const retainDisplayHoldings = (positions: T212Position[], accountType: 'invest' | 'isa') => {
+      const previous = getT212HoldingSnapshots(userId);
+      for (const position of positions) {
+        const holding = parseBrokerHolding(position, userId, accountType, new Date().toISOString(),
+          previous.find((candidate) => candidate.accountType === accountType && candidate.ticker === position.instrument.ticker));
+        if (holding) {
+          const ticker = mapT212Position(position).ticker;
+          displayHoldings.set(ticker, [...(displayHoldings.get(ticker) ?? []), holding]);
+        }
+      }
+      for (const entry of [...t212PriceCache.values(), ...archivedT212PriceEntries.values()]) {
+        entry.holdings = (entry.holdings ?? []).filter((holding) => holding.userId !== userId || holding.accountType !== accountType);
+      }
+    };
     // Track a genuine auth failure (401/403) so the connection-drop banner can
     // distinguish "bad credentials" from "authenticated but flat".
     let authFailed = false;
@@ -324,6 +374,7 @@ async function fetchT212LivePricesInner(userId: string): Promise<Record<string, 
         const positions = await new Trading212Client(investCreds.apiKey, investCreds.apiSecret, investCreds.environment)
           .getPositions();
         allPositions.push(...positions);
+        retainDisplayHoldings(positions, 'invest');
       } catch (err) {
         if (err instanceof Trading212Error && err.statusCode === 429) {
           console.warn('[position-sync] T212 Invest rate-limited — serving stale cache');
@@ -344,6 +395,7 @@ async function fetchT212LivePricesInner(userId: string): Promise<Record<string, 
         const positions = await new Trading212Client(isaCreds.apiKey, isaCreds.apiSecret, isaCreds.environment)
           .getPositions();
         allPositions.push(...positions);
+        retainDisplayHoldings(positions, 'isa');
       } catch (err) {
         if (err instanceof Trading212Error && err.statusCode === 429) {
           console.warn('[position-sync] T212 ISA rate-limited — serving stale cache');
@@ -379,7 +431,7 @@ async function fetchT212LivePricesInner(userId: string): Promise<Record<string, 
     }
 
     // Update the cache
-    updateT212PriceCache(priceMap);
+    updateT212PriceCache(priceMap, displayHoldings);
 
     return prices;
   } catch (error) {

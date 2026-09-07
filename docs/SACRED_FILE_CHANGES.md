@@ -29,6 +29,30 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-09-07 - pending - Approved display-only broker accounting cache
+
+- File: `src/lib/position-sync.ts` (risk-sensitive header). User explicitly
+  approved retaining account-matched GBP accounting in its existing GET/cache
+  path. No closing, order, sizing, stop or polling changes are authorised.
+- Change: retain validated broker GBP cost/value/P&L, purchase evidence and at
+  most 400 daily observations inside the existing persisted price-cache entries.
+  Match user/account/instrument/opening/quantity; invalidate accounting after a
+  confirmed empty account response without changing stale-price behavior.
+- Preserved: quote prices, fetch count/cadence/backoff, position closing and all
+  execution paths. No database schema change or new daemon/cache file.
+- Tests: targeted position-sync tests cover account isolation, existing-request
+  counts, no position updates and empty-account metadata invalidation. All 17
+  pass, including expired accounting recovery without resurrecting quotes and
+  preservation of legacy fresh-cache quote behavior. The full accounting slice
+  passes 61 tests in nine files; full TypeScript and changed-file ESLint pass.
+  Cache persistence defaults remain unchanged for every non-accounting caller.
+- Release: user authorised deployment on 7 September. Engine build
+  `WOvP_xOXHffZxMwN85ofc` active at 15:35 BST; exact live broker-fill cash and
+  unchanged position quantities/stops verified before PIroot's 15:38 release.
+  Execution/risk source, .env, schema and schedule hashes were unchanged.
+  The source patch remains uncommitted; rollback source/build are retained.
+- Author: GitHub Copilot, with explicit user approval.
+
 ### 2026-08-24 - pending - Health gate: measure staleness in trading time, not wall clock
 
 - File(s):

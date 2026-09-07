@@ -84,7 +84,8 @@ export async function persistCache<T>(
 // ── Rehydrate ──
 
 export async function rehydrateCache<T>(
-  options: CachePersistenceOptions
+  options: CachePersistenceOptions,
+  readOptions: { allowExpired?: boolean } = {}
 ): Promise<{ data: T; age: number } | null> {
   try {
     const filepath = cacheFilePath(options.cacheKey);
@@ -111,7 +112,7 @@ export async function rehydrateCache<T>(
     // TTL check
     const now = Date.now();
     const age = now - parsed.cachedAt;
-    if (age > parsed.ttlMs) {
+    if (age > parsed.ttlMs && !readOptions.allowExpired) {
       return null; // Expired
     }
 

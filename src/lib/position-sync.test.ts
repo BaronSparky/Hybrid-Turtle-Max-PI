@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Trading212Error, type T212Position } from './trading212';
 import { shouldFetchOrderHistoryForSync } from './position-sync';
+import { parseBrokerHolding } from './holding-accounting';
 
 const mocks = vi.hoisted(() => ({
   findUnique: vi.fn(),
@@ -293,6 +294,71 @@ describe('fetchT212LivePrices rate-limit handling', () => {
     expect(result).toEqual({ VOD: 72.4 });
     expect(mocks.getPositions).toHaveBeenCalledTimes(1);
     expect(mocks.constructedApiKeys).toEqual(['shared-key']);
+  });
+
+  it('retains account-matched GBP holdings using the existing requests only', async () => {
+    mocks.getPositions.mockImplementation((apiKey: string) => [{
+      ...makePosition('BLFS', 35.25),
+      instrument: { ...makePosition('BLFS', 35.25).instrument, ticker: 'BLFS_US_EQ', currency: 'USD' },
+      walletImpact: { currency: 'GBP', totalCost: apiKey === 'invest-key' ? 27.31 : 54.62, currentValue: 30.46, unrealizedProfitLoss: 3.15, fxImpact: -0.34 },
+    }]);
+    const { fetchT212LivePrices, getT212HoldingSnapshots, updateT212HoldingPurchase } = await import('./position-sync');
+    const pending = fetchT212LivePrices('default-user');
+    await vi.advanceTimersByTimeAsync(1500);
+    await pending;
+    const holdings = getT212HoldingSnapshots('default-user');
+    expect(holdings).toHaveLength(2);
+    expect(holdings.map((holding) => [holding.accountType, holding.costBasisGbp])).toEqual([['invest', 27.31], ['isa', 54.62]]);
+    expect(getT212HoldingSnapshots('other-user')).toEqual([]);
+    updateT212HoldingPurchase(holdings[0], { cashGbp: 27.35, feesGbp: 0.04, shares: 10, costBasisGbp: 27.31, checkedAt: new Date().toISOString() }, new Date().toISOString());
+    expect(getT212HoldingSnapshots('default-user')[0].purchase?.cashGbp).toBe(27.35);
+    await fetchT212LivePrices('default-user');
+    expect(mocks.getPositions).toHaveBeenCalledTimes(2);
+    expect(mocks.getOrderHistory).not.toHaveBeenCalled();
+    expect(mocks.positionUpdate).not.toHaveBeenCalled();
+    expect(mocks.persistCache).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops broker accounting on a confirmed empty response while preserving the existing stale-price behavior', async () => {
+    mocks.findUnique.mockResolvedValue({ ...connectedDualUser(), t212IsaApiKey: null, t212IsaConnected: false });
+    mocks.getPositions.mockResolvedValue([{
+      ...makePosition('BLFS', 35.25),
+      instrument: { ...makePosition('BLFS', 35.25).instrument, currency: 'USD' },
+      walletImpact: { currency: 'GBP', totalCost: 27.31, currentValue: 30.46, unrealizedProfitLoss: 3.15 },
+    }]);
+    const { fetchT212LivePrices, getT212HoldingSnapshots } = await import('./position-sync');
+    await fetchT212LivePrices('default-user');
+    expect(getT212HoldingSnapshots('default-user')).toHaveLength(1);
+    vi.setSystemTime(new Date(2026, 3, 30, 10, 2, 0));
+    mocks.getPositions.mockResolvedValue([]);
+    expect(await fetchT212LivePrices('default-user')).toEqual({ BLFS: 35.25 });
+    expect(getT212HoldingSnapshots('default-user')).toEqual([]);
+    expect(mocks.positionUpdate).not.toHaveBeenCalled();
+  });
+
+  it('restores historical accounting after cache expiry without restoring expired quotes', async () => {
+    const oldTime = new Date(Date.now() - 86400_000).toISOString();
+    const holding = parseBrokerHolding({
+      ...makePosition('BLFS', 35.25),
+      instrument: { ticker: 'BLFS_US_EQ', currency: 'USD' },
+      walletImpact: { currency: 'GBP', totalCost: 27.31, currentValue: 30.46, unrealizedProfitLoss: 3.15 },
+    }, 'default-user', 'invest', oldTime)!;
+    mocks.rehydrateCache.mockResolvedValue({
+      data: { BLFS: { price: 35.25, updatedAt: Date.now() - 86400_000, holdings: [holding] } }, age: 86400_000,
+    });
+    const { rehydrateT212PriceCache, getT212Prices, getT212HoldingSnapshots } = await import('./position-sync');
+    expect(await rehydrateT212PriceCache()).toBe(false);
+    expect(getT212Prices(['BLFS'])).toEqual({});
+    expect(getT212HoldingSnapshots('default-user')[0].history).toHaveLength(1);
+  });
+
+  it('preserves the original fresh-cache quote semantics for legacy entries', async () => {
+    mocks.rehydrateCache.mockResolvedValue({
+      data: { BLFS: { price: 35.25, updatedAt: Date.now() - 86400_000 } }, age: 1000,
+    });
+    const { rehydrateT212PriceCache, getT212Prices } = await import('./position-sync');
+    expect(await rehydrateT212PriceCache()).toBe(true);
+    expect(getT212Prices(['BLFS']).BLFS.price).toBe(35.25);
   });
 });
 

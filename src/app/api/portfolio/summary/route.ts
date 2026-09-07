@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
 import { ensureDefaultUser } from '@/lib/default-user';
 import { normalizeBatchPricesToGBP } from '@/lib/market-data';
-import { calculateGainDollars, calculateGainPercent } from '@/lib/position-sizer';
+import { accountingTradeSelect, getHoldingAccounting } from '@/lib/holding-accounting-service';
 import { apiError } from '@/lib/api-response';
 import { getLivePrices } from '@/lib/live-prices';
 
@@ -51,7 +51,7 @@ export async function GET(request: NextRequest) {
 
     const positions = await prisma.position.findMany({
       where: { userId, status: 'OPEN' },
-      include: { stock: true },
+      include: { stock: true, tradeLogs: { select: accountingTradeSelect } },
     });
 
     const forceRefresh = searchParams.get('refresh') === 'true';
@@ -69,58 +69,53 @@ export async function GET(request: NextRequest) {
     const gbpPrices = tickers.length > 0
       ? await normalizeBatchPricesToGBP(livePrices, stockCurrencies)
       : {};
+    const accountingById = await getHoldingAccounting(positions, gbpPrices, userId);
 
     const enriched = positions.map((p) => {
-      const rawPrice = livePrices[p.stock.ticker] || p.entryPrice;
-      const gbpPrice = gbpPrices[p.stock.ticker] ?? rawPrice;
-
-      // Gain % — same regardless of currency, use raw prices
-      const gainPercent = calculateGainPercent(rawPrice, p.entryPrice);
-
-      // Value & P&L — in GBP
-      const value = gbpPrice * p.shares;
-
-      // Entry value also in GBP for P&L
-      let entryPriceGBP = p.entryPrice;
-      if (p.stock.ticker.endsWith('.L') || /^[A-Z]{2,5}l$/.test(p.stock.ticker)) {
-        entryPriceGBP = p.entryPrice / 100;
-      } else {
-        const currency = (p.stock.currency || 'USD').toUpperCase();
-        if (currency !== 'GBP') {
-          // Approximate: use same FX ratio as current price
-          const fxRatio = rawPrice > 0 ? gbpPrice / rawPrice : 1;
-          entryPriceGBP = p.entryPrice * fxRatio;
-        }
-      }
-      const investedGBP = entryPriceGBP * p.shares;
-      const gainGBP = value - investedGBP;
+      const accounting = accountingById.get(p.id)!;
+      const entryPriceGBP = accounting.cashPaidGbp !== null && p.shares > 0 ? accounting.cashPaidGbp / p.shares : null;
+      const gainPercent = accounting.unrealisedPnlGbp !== null && accounting.cashPaidGbp
+        ? accounting.unrealisedPnlGbp / accounting.cashPaidGbp * 100 : null;
 
       return {
         id: p.id,
         ticker: p.stock.ticker,
+        accountType: p.accountType,
+        entryDate: p.entryDate,
+        entryPriceNative: accounting.entryPriceNative,
+        currentPriceNative: accounting.currentPriceNative ?? livePrices[p.stock.ticker] ?? null,
+        priceCurrency: accounting.priceCurrency,
         sleeve: p.stock.sleeve,
         cluster: p.stock.cluster || 'Unassigned',
         sector: p.stock.sector || 'Unassigned',
         protectionLevel: p.protectionLevel,
-        currentPrice: gbpPrice,
+        currentPrice: accounting.currentPriceGbp,
         entryPrice: entryPriceGBP,
         shares: p.shares,
         gainPercent,
-        gainDollars: gainGBP,
-        value,
+        gainDollars: accounting.unrealisedPnlGbp,
+        value: accounting.valueGbp,
+        accounting,
       };
     });
 
-    const computedTotalValue = enriched.reduce((sum, p) => sum + p.value, 0);
-    const computedPL = enriched.reduce((sum, p) => sum + p.gainDollars, 0);
-    const computedInvested = enriched.reduce((sum, p) => sum + p.entryPrice * p.shares, 0);
+    const computedTotalValue = enriched.every((position) => position.value !== null)
+      ? enriched.reduce((sum, position) => sum + position.value!, 0) : null;
+    const computedPL = enriched.every((position) => position.gainDollars !== null)
+      ? enriched.reduce((sum, position) => sum + position.gainDollars!, 0) : null;
+    const computedInvested = enriched.every((position) => position.accounting.cashPaidGbp !== null)
+      ? enriched.reduce((sum, position) => sum + position.accounting.cashPaidGbp!, 0) : null;
+    const computedNetGain = enriched.every((position) => position.accounting.netGainGbp !== null)
+      ? enriched.reduce((sum, position) => sum + position.accounting.netGainGbp!, 0) : null;
+    const computedExitCosts = enriched.every((position) => position.accounting.estimatedExitCostsGbp !== null)
+      ? enriched.reduce((sum, position) => sum + position.accounting.estimatedExitCostsGbp!, 0) : null;
     const equityValue = user?.equity ?? 0;
 
     // Use T212 account values as source of truth when available (already GBP-converted by T212)
     const totalValue = user?.t212TotalValue ?? computedTotalValue;
     const unrealisedPL = user?.t212UnrealisedPL ?? computedPL;
     const invested = user?.t212Invested ?? computedInvested;
-    const availableCash = user?.t212Cash ?? Math.max(0, equityValue - computedInvested);
+    const availableCash = user?.t212Cash ?? (computedInvested !== null ? Math.max(0, equityValue - computedInvested) : null);
 
     const sleeveMap = new Map<string, number>();
     const clusterMap = new Map<string, number>();
@@ -135,7 +130,7 @@ export async function GET(request: NextRequest) {
           : p.sleeve === 'HEDGE'
           ? 'Hedge'
           : 'High-Risk';
-      sleeveMap.set(sleeveLabel, (sleeveMap.get(sleeveLabel) || 0) + p.value);
+      sleeveMap.set(sleeveLabel, (sleeveMap.get(sleeveLabel) || 0) + (p.value ?? 0));
 
       // Use sector as fallback when cluster is missing
       const clusterLabel = p.cluster && p.cluster !== 'Unassigned'
@@ -143,7 +138,7 @@ export async function GET(request: NextRequest) {
         : p.sector && p.sector !== 'Unassigned'
         ? p.sector
         : 'Uncategorised';
-      clusterMap.set(clusterLabel, (clusterMap.get(clusterLabel) || 0) + p.value);
+      clusterMap.set(clusterLabel, (clusterMap.get(clusterLabel) || 0) + (p.value ?? 0));
       levelMap.set(p.protectionLevel, (levelMap.get(p.protectionLevel) || 0) + 1);
     }
 
@@ -161,6 +156,16 @@ export async function GET(request: NextRequest) {
     );
 
     return NextResponse.json({
+      accountingSummary: {
+        cashPaidGbp: computedInvested,
+        valueGbp: computedTotalValue,
+        unrealisedPnlGbp: computedPL,
+        netGainGbp: computedNetGain,
+        netGainPercent: computedNetGain !== null && computedInvested ? computedNetGain / computedInvested * 100 : null,
+        estimatedExitCostsGbp: computedExitCosts,
+        complete: enriched.every((position) => position.accounting.cashPaidGbp !== null && position.accounting.valueGbp !== null),
+        allPurchasesRecorded: enriched.every((position) => ['BROKER_FILLS', 'RECORDED_FILLS'].includes(position.accounting.cashPaidSource)),
+      },
       kpis: {
         totalValue,
         unrealisedPL,

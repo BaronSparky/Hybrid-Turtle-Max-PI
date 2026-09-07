@@ -46,7 +46,7 @@ export interface JournalPositionContext {
   currentStop: number;
   currentPrice: number;
   rMultiple: number;
-  gainPercent: number;
+  gainPercent: number | null;
   priceCurrency?: string;
   entryDate: string;
 }
@@ -316,8 +316,8 @@ export default function JournalDrawer({
               {ctx.rMultiple >= 0 ? '+' : ''}{ctx.rMultiple.toFixed(1)}R
             </span>
             <span>{daysHeld(ctx.entryDate)}d held</span>
-            <span className={cn(ctx.gainPercent >= 0 ? 'text-profit' : 'text-loss')}>
-              {ctx.gainPercent >= 0 ? '+' : ''}{ctx.gainPercent.toFixed(1)}%
+            <span className={cn(ctx.gainPercent === null ? 'text-muted-foreground' : ctx.gainPercent >= 0 ? 'text-profit' : 'text-loss')}>
+              {ctx.gainPercent === null ? 'N/A' : `${ctx.gainPercent >= 0 ? '+' : ''}${ctx.gainPercent.toFixed(1)}%`}
             </span>
           </div>
         )}

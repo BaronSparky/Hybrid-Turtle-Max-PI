@@ -6,6 +6,7 @@ import { calculateRMultiple, calculateGainPercent, calculateGainDollars } from '
 import { getBatchPrices, getBatchQuotes, getMarketRegime, normalizeBatchPricesToGBP, getQuickPrice, getFXRate, getDailyPrices, calculateATR } from '@/lib/market-data';
 import { buildInitialRiskFields } from '@/lib/risk-fields';
 import { computeHoldingEconomics } from '@/lib/holding-economics';
+import { accountingTradeSelect, getHoldingAccounting } from '@/lib/holding-accounting-service';
 import { validateRiskGates } from '@/lib/risk-gates';
 import { apiError } from '@/lib/api-response';
 import { logEVRecord } from '@/lib/ev-tracker';
@@ -69,7 +70,9 @@ export async function GET(request: NextRequest) {
       where,
       include: {
         stock: true,
-        stopHistory: { orderBy: { createdAt: 'desc' }, take: 5 },
+        stopHistory: { orderBy: { createdAt: 'desc' }, take: 100 },
+        _count: { select: { stopHistory: true } },
+        tradeLogs: { select: accountingTradeSelect },
       },
       orderBy: { updatedAt: 'desc' },
     });
@@ -89,6 +92,7 @@ export async function GET(request: NextRequest) {
     const gbpPrices = openTickers.length > 0
       ? await normalizeBatchPricesToGBP(livePrices, stockCurrencies)
       : {};
+    const accountingById = await getHoldingAccounting(positions.filter((position) => position.status === 'OPEN'), gbpPrices, userId);
 
     // Compute gap risk for open HIGH_RISK positions (advisory only)
     const GAP_RISK_ATR_MULTIPLIER = 2;
@@ -152,6 +156,7 @@ export async function GET(request: NextRequest) {
 
     // Enrich with calculated fields using GBP-normalised prices
     const enriched = positions.map((p) => {
+      const accounting = accountingById.get(p.id);
       const rawPrice = p.status === 'OPEN'
         ? (livePrices[p.stock.ticker] || p.entryPrice)
         : (p.exitPrice || p.entryPrice);
@@ -180,11 +185,12 @@ export async function GET(request: NextRequest) {
         if (isUK) entryPriceGBP = p.entryPrice / 100;
       }
 
-      // Gain % uses raw prices (currency-independent)
-      const gainPercent = calculateGainPercent(rawPrice, p.entryPrice);
+      const gainPercent = accounting
+        ? accounting.unrealisedPnlGbp !== null && accounting.cashPaidGbp ? accounting.unrealisedPnlGbp / accounting.cashPaidGbp * 100 : null
+        : calculateGainPercent(rawPrice, p.entryPrice);
       const rMultiple = calculateRMultiple(rawPrice, p.entryPrice, p.initialRisk);
-      const gainDollars = currentPriceGBP * p.shares - entryPriceGBP * p.shares;
-      const value = currentPriceGBP * p.shares;
+      const gainDollars = accounting ? accounting.unrealisedPnlGbp : currentPriceGBP * p.shares - entryPriceGBP * p.shares;
+      const value = accounting ? accounting.valueGbp : currentPriceGBP * p.shares;
 
       // Risk at stop in GBP (portfolio-level)
       const stopGBP = isUK ? (p.currentStop || 0) / 100
@@ -193,11 +199,7 @@ export async function GET(request: NextRequest) {
           : (p.currentStop || 0);
       const { initialRiskGBP, riskGBP } = buildInitialRiskFields(entryPriceGBP, stopGBP, p.shares);
 
-      // Fee-adjusted economics (advisory / display-only). Models the standard
-      // Trading 212 charges T212's API never itemises, so the kiosk can show
-      // whether the stop locks in real profit after costs. UK equities pay
-      // stamp duty (ETFs exempt); non-GBP instruments pay the 0.15% FX fee.
-      const economics = computeHoldingEconomics({
+      const economics = accounting ?? computeHoldingEconomics({
         entryPriceGbp: entryPriceGBP,
         currentPriceGbp: currentPriceGBP,
         currentStopGbp: stopGBP,
@@ -228,7 +230,9 @@ export async function GET(request: NextRequest) {
         estimatedCostsGBP: economics.estimatedCostsGbp,
         netGainGBP: economics.netGainGbp,
         stopProfitGBP: economics.stopProfitGbp,
-        stopLocksInProfit: economics.stopLocksInProfit,
+        stopLocksInProfit: accounting ? accounting.stopAboveBreakeven : 'stopLocksInProfit' in economics && economics.stopLocksInProfit,
+        accounting: accounting ?? null,
+        stopAdjustmentCount: p._count?.stopHistory ?? p.stopHistory.length,
         pyramidAdds: addsMap.get(p.id) ?? 0,
         gapRisk: gapRiskMap.get(p.stock.ticker) ?? null,
         // Price source and freshness

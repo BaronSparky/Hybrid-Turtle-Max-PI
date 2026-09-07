@@ -101,4 +101,53 @@ describe('computeHoldingEconomics', () => {
     });
     expect(e.totalBuyCostGbp).toBeCloseTo(1000 + 1000 * 0.01, 6);
   });
+
+  it('keeps recorded GBP purchase cash fixed when current FX changes', () => {
+    const result = computeHoldingEconomics({
+      ...base,
+      shares: 1,
+      entryPriceGbp: 70,
+      currentPriceGbp: 70,
+      currentStopGbp: 65,
+      appliesFxFee: true,
+      recordedPurchase: { totalCostGbp: 75.1125, feesGbp: 0.1125 },
+    });
+    expect(result.totalBuyCostGbp).toBe(75.1125);
+    expect(result.netGainGbp).toBeCloseTo(-5.2175, 6);
+    expect(result.stopProfitGbp).toBeCloseTo(-10.21, 6);
+    expect(result.estimatedCostsGbp).toBeCloseTo(0.2175, 6);
+    expect(result.estimatedExitCostsGbp).toBeCloseTo(0.105, 6);
+  });
+
+  it('does not add modeled entry charges to a fee-inclusive recorded purchase', () => {
+    const result = computeHoldingEconomics({
+      ...base,
+      appliesFxFee: true,
+      appliesStampDuty: true,
+      recordedPurchase: { totalCostGbp: 1002, feesGbp: 2 },
+    });
+    expect(result.totalBuyCostGbp).toBe(1002);
+    expect(result.netGainGbp).toBeCloseTo(96.35, 6);
+    expect(result.estimatedCostsGbp).toBeCloseTo(3.65, 6);
+  });
+
+  it('does not report unknown recorded fees as zero or fabricate a breakdown', () => {
+    const result = computeHoldingEconomics({
+      ...base,
+      recordedPurchase: { totalCostGbp: 1002, feesGbp: null },
+    });
+    expect(result.netGainGbp).toBe(98);
+    expect(result.estimatedCostsGbp).toBeNull();
+    expect(result.estimatedExitCostsGbp).toBe(0);
+  });
+
+  it('rejects invalid recorded cash or fees instead of substituting a price estimate', () => {
+    for (const recordedPurchase of [
+      { totalCostGbp: Number.NaN, feesGbp: null },
+      { totalCostGbp: -10, feesGbp: 0 },
+      { totalCostGbp: 10, feesGbp: 11 },
+    ]) {
+      expect(() => computeHoldingEconomics({ ...base, recordedPurchase })).toThrow(RangeError);
+    }
+  });
 });

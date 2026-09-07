@@ -20,6 +20,8 @@ vi.mock('@/lib/market-data', () => ({
 
 vi.mock('@/lib/position-sync', () => ({
   getT212Prices: vi.fn(() => ({})),
+  getT212HoldingSnapshots: vi.fn(() => ([])),
+  updateT212HoldingPurchase: vi.fn(),
 }));
 
 vi.mock('@/lib/live-prices', () => ({
@@ -55,6 +57,7 @@ describe('/api/positions GET risk fields', () => {
           currency: 'GBP',
         },
         stopHistory: [],
+        _count: { stopHistory: 16 },
       },
     ]);
     prismaMock.tradeLog.groupBy.mockResolvedValue([]);
@@ -70,6 +73,9 @@ describe('/api/positions GET risk fields', () => {
     expect(body[0].initialRiskGBP).toBe(50);
     expect(body[0].riskGBP).toBe(50);
     expect(body[0].initialRiskGBP).toBe(body[0].riskGBP);
+    expect(body[0].stopAdjustmentCount).toBe(16);
+    expect(body[0].accounting.cashPaidGbp).toBe(1000);
+    expect(body[0].accounting.netGainGbp).toBe(100);
   });
 
   // Regression: portfolio + plan pages dropped the &source=trading212 filter

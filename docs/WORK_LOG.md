@@ -11,6 +11,104 @@ wrong without it.
 
 ---
 
+## 2026-09-07 - GBP release source publication
+
+User authorised committing and pushing the deployed accounting/card changes in
+both repositories. Publication scope is the accounting implementation, tests,
+release notes and these accounting log entries. Earlier backtest/replay work,
+including its separate log entries, remains unstaged.
+
+PIroot main also has four pre-existing local commits for window-alert controls
+and Sonos handling. Publishing main includes those ancestors unchanged; their
+installed runtime baselines were already verified during deployment. No runtime
+source, production files or trading state changed during publication. The older
+entries below retain their original pre-publication status as historical context.
+
+## 2026-09-07 - GBP accounting deployed to the Pi
+
+User authorised "Deploy". Released the accounting/card work only, engine first:
+HybridTurtle active at 15:35:49 BST, PIroot bridge active at 15:38:42 BST.
+Build ID: `WOvP_xOXHffZxMwN85ofc`, built on the PC from base `dc18377` plus the
+approved accounting changes. No Git commit, push or branch change was made.
+
+- Scoped artifacts: the new Next production build and 11 engine runtime source
+  files; PIroot received only hybridturtle.py, display/index.html, admin/index.html
+  and admin/sw.js (v78). Earlier research work and PIroot's four existing local
+  commits were not swept into the release. Installed PIroot baselines matched
+  local HEAD before replacement.
+- Lockfile/schema/config hashes matched the Pi; zero pending migrations. No
+  dependency install, schema change, configuration edit or scheduler change.
+  Verified unchanged open positions, shares, entry prices and stops, plus hashes
+  of the execution, sizing, stop and risk code and .env. No trade action was sent.
+- Production build passed compilation/typechecking. Live API and actual PIroot
+  WebSocket broadcast both reconciled all four purchases to BROKER_FILLS:
+  GBP136.30 total cash paid. First fresh verified value GBP142.20; estimated
+  net GBP5.6867 at that observation, not a fixed quote or whole-account return.
+- BLFS cash27.35, native USD stop34.38 and all16 stop adjustments verified.
+  All four purchase records and the first daily observations reached the existing
+  disk cache. Served admin HTML/service worker matched the installed files.
+- Engine heartbeat HTTP200; engine, data bridge and config service all active.
+  Kiosk reloaded with F5 and a navigation-only command. Actual720x720 Pi screenshot
+  confirmed all four holdings fit without clipping. No Pi build or new daemon.
+- Rollback retained at
+  `/home/nigel/gbp-release-20260907-WOvP_xOXHffZxMwN85ofc`: previous .next build,
+  engine-source-before.tar, engine-new-files.txt and piroot-before.tar. Restore
+  matching source/build together; do not restore or replace the live database.
+
+Live PIroot: https://192.168.68.72:8001/ . Engine portal:
+http://192.168.68.72:8004/portfolio/positions . Phone/PWA needs a normal refresh;
+the kiosk is already refreshed. Next daily history point is naturally not yet
+observable. Source checkouts remain uncommitted, and the Pi now has the same
+approved source patch over dc18377; account for that before any later Git update.
+
+## 2026-09-07 - GBP accounting final compatibility checks
+
+Final follow-up within the same local implementation: the holdings table and
+journal preserve missing GBP data as N/A instead of zero or native-currency
+estimates. Two server-rendered table tests distinguish unknown values from a
+genuine zero. A concurrent different-holding lookup regression first reproduced
+five history GETs against a four-request limit; atomic reservation now enforces
+the cap. No execution behavior changed.
+
+Final gate:61 TypeScript tests in nine files,5 Python tests, full TypeScript and
+scoped ESLint pass. Browser layout and canvas-buffer checks passed; the editor
+browser resizes during some screenshot captures, so actual Pi visual verification
+remains a release check. Earlier research files and frozen protocol were not
+changed by this phase. Still uncommitted, unpushed and undeployed.
+
+## 2026-09-07 - GBP position accounting and PIroot cards
+
+Implemented the user's requested engine-first accounting correction, read-only
+Trading 212 reconciliation and existing PIroot card enhancements. All changes
+are local and uncommitted. No deployment, database migration, order, sizing,
+stop-rule or position-closing change was made. User explicitly approved the
+display-only metadata change in risk-sensitive position-sync.ts.
+
+- Today's FX no longer reprices historical cash paid. GBP cost/value/P&L come
+  from account-matched broker holdings; exact cash includes matched BUY fill
+  charges once. Unknown data stays null and estimates are labelled.
+- Fresh read-only broker evidence established that totalCost excludes the entry
+  FX charge for these holdings: BLFS cost 27.31 versus actual cash 27.35, fee0.04.
+  Four actual purchases total GBP136.30, observed value142.22, estimated net
+  after exit FX5.70667 at 12:58:03UTC. This is not a whole-account return.
+- Existing price-cache metadata retains purchase evidence and at most400 daily
+  observations without treating expired history as a fresh quote. No additional
+  daemon/cache file/schema. Bounded, coalesced history GETs identify purchase cash.
+- Both APIs expose one accounting result; PIroot's bridge/cards no longer infer
+  FX or gross-to-net values. Native stops are paired with their estimated GBP
+  outcome. Lifetime stop counts replace the misleading recent-history length.
+- Kiosk remains compact; admin adds costs, FX, observed history and stop changes.
+  Older GBP history is unavailable, not reconstructed with current FX. Closed
+  totals retain existing tracked-data limits; dividends/partial sales excluded.
+- Verified:58 focused TypeScript tests,5 Python tests, full tsc, scoped ESLint,
+  four broker/fill reconciliations, desktop/mobile/kiosk browser checks and canvas
+  pixels. Ruff has one unchanged scan-action SIM108 warning (baseline had two).
+
+Details, changed files and manual release checks: [GBP holding accounting](GBP-HOLDING-ACCOUNTING.md).
+PIroot main was already four commits ahead of origin; do not sweep those or the
+earlier research changes into a deployment. Next: authorised engine-first release,
+then check live reconciliation and next-day history retention.
+
 ## 2026-08-18 — Trading-results investigation: entry, exits, execution
 
 ### Why

@@ -27,7 +27,7 @@ const palette = ['#7c3aed', '#3b82f6', '#22c55e', '#f59e0b', '#ef4444', '#06b6d4
 interface DistributionItem { name: string; value: number; }
 interface PortfolioPositionSummary { ticker: string; sleeve: string; protectionLevel: string; sector?: string; cluster?: string; }
 interface PortfolioSummary {
-  kpis?: { totalValue: number; unrealisedPL: number; cash?: number; equity: number; openPositions: number; currency?: string };
+  kpis?: { totalValue: number | null; unrealisedPL: number | null; cash?: number | null; equity: number; openPositions: number; currency?: string };
   distributions?: { protectionLevels: DistributionItem[]; sleeves: DistributionItem[]; clusters: DistributionItem[] };
   positions?: PortfolioPositionSummary[];
   performance?: { date: string; value: number }[];
@@ -55,8 +55,8 @@ export default function DistributionTab() {
     };
   }, [summary]);
 
-  const totalValue = summary?.kpis?.totalValue ?? 0;
-  const unrealisedPL = summary?.kpis?.unrealisedPL ?? 0;
+  const totalValue = summary?.kpis?.totalValue;
+  const unrealisedPL = summary?.kpis?.unrealisedPL;
   const cash = summary?.kpis?.cash;
   const equity = summary?.kpis?.equity ?? 0;
   const openPositions = summary?.kpis?.openPositions ?? 0;
@@ -86,8 +86,8 @@ export default function DistributionTab() {
     <div className="space-y-6">
       <KPIBanner
         items={[
-          { label: 'Portfolio Value', value: formatCurrency(totalValue, currency) },
-          { label: 'Unrealised P&L', value: formatCurrency(unrealisedPL, currency) },
+          { label: 'Portfolio Value', value: totalValue != null ? formatCurrency(totalValue, currency) : 'N/A' },
+          { label: 'Unrealised P&L', value: unrealisedPL != null ? formatCurrency(unrealisedPL, currency) : 'N/A' },
           { label: 'Available Cash', value: cash != null ? formatCurrency(cash, currency) : 'N/A' },
           { label: 'Equity', value: formatCurrency(equity, currency) },
           { label: 'Open Positions', value: String(openPositions) },

@@ -62,9 +62,9 @@ interface PositionData {
   protectionLevel: string;
   currentPrice: number;
   rMultiple: number;
-  gainPercent: number;
-  gainDollars: number;
-  value: number;
+  gainPercent: number | null;
+  gainDollars: number | null;
+  value: number | null;
   initialRiskGBP: number;
   riskGBP?: number;
   priceCurrency: string;
@@ -89,9 +89,9 @@ interface PositionApiResponse {
   protectionLevel?: string;
   currentPrice?: number;
   rMultiple?: number;
-  gainPercent?: number;
-  gainDollars?: number;
-  value?: number;
+  gainPercent?: number | null;
+  gainDollars?: number | null;
+  value?: number | null;
   initialRiskGBP?: number;
   riskGBP?: number;
   priceCurrency?: string;
@@ -169,9 +169,9 @@ function PositionsPageInner() {
         protectionLevel: p.protectionLevel || 'INITIAL',
         currentPrice: p.currentPrice || p.entryPrice,
         rMultiple: p.rMultiple || 0,
-        gainPercent: p.gainPercent || 0,
-        gainDollars: p.gainDollars || 0,
-        value: p.value || (p.currentPrice ?? p.entryPrice) * p.shares,
+        gainPercent: p.gainPercent ?? null,
+        gainDollars: p.gainDollars ?? null,
+        value: p.value ?? null,
         initialRiskGBP: p.initialRiskGBP ?? p.riskGBP ?? 0,
         riskGBP: p.riskGBP,
         priceCurrency: p.priceCurrency || 'GBP',

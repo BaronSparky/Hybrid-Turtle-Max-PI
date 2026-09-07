@@ -1,9 +1,8 @@
 /**
  * Fee-adjusted holding economics (advisory / display-only).
  *
- * Trading 212's API does not itemise the fees it charges, so the costs that
- * decide whether a stop locks in *real* profit have to be modelled. The
- * standard T212 retail charges are:
+ * Recorded purchase cash is preferred. When unavailable, entry charges and
+ * future exit charges are estimates based on standard retail rates:
  *
  *   - FX fee 0.15% on every currency conversion — applies on both the buy and
  *     the eventual sell of any non-GBP-denominated instrument;
@@ -11,9 +10,9 @@
  *     cost that does not apply to ETFs;
  *   - no commission on stocks/ETFs.
  *
- * Everything here is advisory: it answers "how much is T212 costing me?" and
- * "is my stop above break-even after those costs?". It never feeds position
- * sizing, stop placement, or execution.
+ * Fill history can itemise entry charges; net purchase cash already includes
+ * them. Stop outcomes assume the indicated fill price and FX, not guaranteed
+ * proceeds. This never feeds position sizing, stop placement or execution.
  */
 
 /** Standard Trading 212 fee rates, expressed as fractions. */
@@ -44,6 +43,10 @@ export interface HoldingEconomicsInput {
   appliesStampDuty: boolean;
   /** Override the standard T212 fee rates (e.g. for testing or what-ifs). */
   fees?: Partial<T212FeeModel>;
+  recordedPurchase?: {
+    totalCostGbp: number;
+    feesGbp: number | null;
+  };
 }
 
 export interface HoldingEconomics {
@@ -58,14 +61,15 @@ export interface HoldingEconomics {
    * Estimated round-trip T212 costs: buy FX fee + stamp duty + sell FX fee
    * evaluated at the current price, GBP. The "what T212 is charging me" figure.
    */
-  estimatedCostsGbp: number;
+  estimatedCostsGbp: number | null;
+  estimatedExitCostsGbp: number;
   /** Net profit/loss if sold now at the current price, after all costs, GBP. */
   netGainGbp: number;
   /** Net profit/loss if the stop fired now, after all costs, GBP. Null when no stop. */
   stopProfitGbp: number | null;
   /**
-   * True when the stop sits above break-even — the holding is set to realise a
-   * profit (after costs) even if the stop is hit.
+  * True when the indicated stop exceeds estimated break-even. Gaps, slippage,
+  * FX movement and charges outside the model can still change the outcome.
    */
   stopLocksInProfit: boolean;
 }
@@ -104,6 +108,7 @@ export function computeHoldingEconomics(input: HoldingEconomicsInput): HoldingEc
       totalBuyCostGbp: 0,
       breakevenPriceGbp: 0,
       estimatedCostsGbp: 0,
+      estimatedExitCostsGbp: 0,
       netGainGbp: 0,
       stopProfitGbp: null,
       stopLocksInProfit: false,
@@ -113,7 +118,12 @@ export function computeHoldingEconomics(input: HoldingEconomicsInput): HoldingEc
   const investedGbp = entry * shares;
   const buyFxFee = investedGbp * fxFeeRate;
   const stampDuty = investedGbp * stampDutyRate;
-  const totalBuyCostGbp = investedGbp + buyFxFee + stampDuty;
+  const totalBuyCostGbp = input.recordedPurchase?.totalCostGbp ?? investedGbp + buyFxFee + stampDuty;
+  const buyFeesGbp = input.recordedPurchase ? input.recordedPurchase.feesGbp : buyFxFee + stampDuty;
+  if (!Number.isFinite(totalBuyCostGbp) || totalBuyCostGbp <= 0 ||
+      (buyFeesGbp !== null && (!Number.isFinite(buyFeesGbp) || buyFeesGbp < 0 || buyFeesGbp > totalBuyCostGbp))) {
+    throw new RangeError('Invalid recorded GBP purchase cost or fees');
+  }
 
   // Net sale proceeds for a gross GBP price per share, after the sell-side FX fee.
   const netProceeds = (pricePerShare: number) => pricePerShare * shares * (1 - fxFeeRate);
@@ -123,7 +133,7 @@ export function computeHoldingEconomics(input: HoldingEconomicsInput): HoldingEc
   const breakevenPriceGbp = totalBuyCostGbp / (shares * (1 - fxFeeRate));
 
   const sellFxFeeAtCurrent = current * shares * fxFeeRate;
-  const estimatedCostsGbp = buyFxFee + stampDuty + sellFxFeeAtCurrent;
+  const estimatedCostsGbp = buyFeesGbp === null ? null : buyFeesGbp + sellFxFeeAtCurrent;
 
   const netGainGbp = netProceeds(current) - totalBuyCostGbp;
   const stopProfitGbp = stop !== null ? netProceeds(stop) - totalBuyCostGbp : null;
@@ -133,6 +143,7 @@ export function computeHoldingEconomics(input: HoldingEconomicsInput): HoldingEc
     totalBuyCostGbp,
     breakevenPriceGbp,
     estimatedCostsGbp,
+    estimatedExitCostsGbp: sellFxFeeAtCurrent,
     netGainGbp,
     stopProfitGbp,
     stopLocksInProfit,

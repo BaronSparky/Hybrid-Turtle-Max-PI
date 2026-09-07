@@ -24,9 +24,9 @@ interface Position {
   protectionLevel: string;
   currentPrice: number;
   rMultiple: number;
-  gainPercent: number;
-  gainDollars: number;
-  value: number;
+  gainPercent: number | null;
+  gainDollars: number | null;
+  value: number | null;
   initialRiskGBP?: number;
   // @deprecated Use initialRiskGBP instead.
   riskGBP?: number;
@@ -415,13 +415,13 @@ export default function PositionsTable({ positions, onUpdateStop, onExitPosition
                   <span
                     className={cn(
                       'font-mono text-sm',
-                      pos.gainPercent >= 0 ? 'text-profit' : 'text-loss'
+                      pos.gainPercent === null ? 'text-muted-foreground' : pos.gainPercent >= 0 ? 'text-profit' : 'text-loss'
                     )}
                   >
-                    {formatPercent(pos.gainPercent)}
+                    {pos.gainPercent === null ? 'N/A' : formatPercent(pos.gainPercent)}
                   </span>
                 </td>
-                <td className="text-right font-mono text-sm">{formatCurrency(pos.value)}</td>
+                <td className="text-right font-mono text-sm">{pos.value === null ? 'N/A' : formatCurrency(pos.value)}</td>
                 <td className="text-right">
                   <span
                     className={cn(
@@ -1108,8 +1108,8 @@ export default function PositionsTable({ positions, onUpdateStop, onExitPosition
                 </div>
                 <div className="bg-navy-900 rounded-lg p-2.5">
                   <span className="text-muted-foreground text-xs">P&L</span>
-                  <p className={cn('font-mono font-medium', exitModal.gainPercent >= 0 ? 'text-profit' : 'text-loss')}>
-                    {formatPercent(exitModal.gainPercent)}
+                  <p className={cn('font-mono font-medium', exitModal.gainPercent === null ? 'text-muted-foreground' : exitModal.gainPercent >= 0 ? 'text-profit' : 'text-loss')}>
+                    {exitModal.gainPercent === null ? 'N/A' : formatPercent(exitModal.gainPercent)}
                   </p>
                 </div>
               </div>
