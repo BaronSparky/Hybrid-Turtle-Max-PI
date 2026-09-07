@@ -11,6 +11,69 @@ wrong without it.
 
 ---
 
+## 2026-09-07 - Stock presentation committed and deployed
+
+User authorised "commit and deploy" for the presentation changes only. PIroot
+commit `5c934e0c0af3948154c00794dbee61c133cf014f` contains five files
+(255 insertions, 52 deletions). Deployed its two HTML views and admin service
+worker v79 at 17:01:07 BST. No push was requested or performed; the engine's
+backtest/replay work and its separate log entries remain unstaged and undeployed.
+
+- Reran `node --test C:\GitHub\PIroot\tests\hybridturtle-presentation.test.cjs`:
+  17 tests passed. Exported only the three runtime files from the source commit.
+  Windows Git initially exported CRLF archive members; the byte check rejected
+  that bundle before upload. Command-scoped `core.autocrlf=false` and `core.eol=lf`
+  produced an archive matching the committed bytes without changing Git config.
+- Verified the installed baseline, bundle/member hashes, Pi-side JavaScript
+  syntax and extracted rollback files. Installed HTML first, service worker last.
+  Installed assets match the source commit; HTTP-served admin HTML and v79 service
+  worker match exactly. All three services stayed active with unchanged PIDs and
+  start times; no restart, engine build, dependency install or Pi Git update.
+- Protected engine/accounting/bridge code, service definitions and .env hashes
+  remained unchanged. No trading rules, stops, sizing, polling, schedule or power
+  policy changed. Only normal kiosk reloads and navigation commands were sent;
+  no scan, sync, order or stop action was invoked.
+- The live WebSocket feed reported four holdings with fresh accounting, zero
+  pending stops and the existing EXIT_REVIEW headline flagging two positions.
+  This release only exposes that guidance; no exit action was taken.
+- Physical kiosk captures showed the clock despite confirmed navigation events.
+  A focused reload produced a new frame, but the stock-page capture remains
+  unverified. The app reported awake with the stock card enabled. No service or
+  power workaround was attempted. Prior fixture layout tests passed; a real
+  kiosk stock-page check and normal phone/PWA refresh remain manual release gates.
+- Verified three-file rollback: `/home/nigel/stock-presentation-20260907-5c934e0/previous-static.tar`.
+  Release evidence is retained in the same directory. Restore only these static
+  assets if needed, never the database, .env, engine build or Python bridge.
+
+Live PIroot: https://192.168.68.72:8001/ . Confidence: verified for committed and
+served assets, tests and service integrity; physical-view acceptance is pending.
+
+## 2026-09-07 - Stock presentation priorities, local only
+
+Implemented the presentation review's first three priorities in PIroot after the
+user said "do it": visible engine guidance, prominent price freshness and readable
+stock labels. The two HTML views, admin shell version (v79), dependency-free Node
+tests and PIroot accounting notes changed. No engine runtime, bridge accounting,
+trading rules/actions, polling, scheduler, schema or live state changed.
+
+- The kiosk shows the existing decision/headline/urgency and pending-stop count.
+  Compact account totals retain all four holdings at 720x720 with 12px metric
+  captions, an action banner and a blocker present.
+- Price age is separate from engine availability. Old or missing observations
+  are explicit in the summary and affected rows; expanded phone values use the
+  same last-observed wording. No current FX or new return metrics are calculated.
+- Verified 17 Node tests, stylesheet parsing, editor diagnostics, and browser
+  fresh/stale/missing/offline states at 320/390/1440px. Expanded details survive
+  refresh; offline controls stay disabled. Kiosk fit passes in three price states.
+- Inspected the 720px kiosk screenshot. Phone screenshots were unreliable due to
+  viewport resizing/download limitations; rendered DOM/style/overflow checks pass.
+  Fixtures use saved observations, not live quotes. No trade messages were sent.
+- Compared action/settings code and network/timer call sites against committed
+  source: unchanged. Warning severity and detail order were deliberately retained.
+- Not committed, pushed or deployed. Existing backtest/replay work remains local
+  and untouched. Next: review the local presentation, then authorise deployment;
+  physical kiosk and phone-PWA checks remain part of that separate release.
+
 ## 2026-09-07 - GBP release source publication
 
 User authorised committing and pushing the deployed accounting/card changes in
