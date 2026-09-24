@@ -66,7 +66,7 @@ export async function GET() {
       max_cluster_pct: st.maxClusterPct, max_super_cluster_pct: st.maxSuperClusterPct,
       weekly_adx: st.weeklyAdx, vol_regime: st.volRegime,
       dual_regime_aligned: st.dualRegimeAligned, bis_score: st.bisScore,
-    });
+    }, { rsUnits: 'percent' });
     const scored = scoreRow(row);
 
     if (st.entryTrigger <= 0 || st.stopLevel <= 0 || st.stopLevel >= st.entryTrigger) continue;

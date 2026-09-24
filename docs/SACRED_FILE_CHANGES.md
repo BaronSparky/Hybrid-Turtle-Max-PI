@@ -29,6 +29,41 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-09-24 - uncommitted, not deployed - RS unit fixes (dual-score normaliseRow, candidate-grade RS gate)
+
+- Approval: user asked to fix both bugs found in the 24 September review.
+- File(s): `src/lib/dual-score.ts` (sacred), `src/lib/candidate-grade.ts`,
+  callers `src/cron/nightly.ts`, `src/app/api/plan/allocation/route.ts`,
+  `src/app/api/plan/allocation-score/route.ts`; research script
+  `scripts/backtest-score-gates.ts` kept in parity.
+- Why (1): `normaliseRow()` multiplied any RS strictly inside ±1 by 100, on the
+  assumption it was a decimal fraction. Snapshot/DB rows are already percent. So
+  in the nightly ScoreBreakdown that auto-trade reads, a stock 0.4% ahead of SPY
+  scored full RS credit (+40%), and one 0.4% behind scored zero. The dashboard DB
+  path (`dbRowToSnapshotRow`) never had this conversion, so the dashboard and
+  auto-trade could show different NCS for the same row.
+  Fix: an opt-in `normaliseRow(raw, { rsUnits: 'percent' })`, passed by the three
+  DB-sourced callers. The default `'auto'` keeps the CSV-import behaviour.
+- Why (2): the A-grade check `relativeStrength >= minRelativeStrength (0)` could
+  never fail, because the scan's relativeStrength is 0-100 with 50 = level with
+  SPY over 20 days. Default is now 50, so an A-grade candidate must not be
+  lagging SPY. The check detail now states the scale.
+- Behaviour preserved: all BQS/FWS/NCS weights, formulas, penalties, thresholds
+  and the ATR% heuristic are unchanged. CSV-sourced normalisation is unchanged.
+  RS values outside ±1% score exactly as before. Other grade checks, ordering,
+  sizing, risk gates, stops and order submission are untouched.
+- Intended behaviour change: nightly NCS moves for stocks whose 3-month RS is
+  within ±1% of SPY; the RS score component moves by at most ~10.5 points. A-grade
+  now rejects breakouts whose 20-day return lags SPY (RS < 50). In the historical
+  breakout sample, about 2-4% of signals had RS below 50, so expected fill-rate
+  impact is small.
+- Tests: new candidate-grade cases (RS 35 → B, RS 50 → A, default is 50) and
+  dual-score cases (percent mode keeps ±0.4, RS component values, values outside
+  ±1 unchanged). Fixtures that used percent-style RS (8/10) moved to 60 on the
+  0-100 scale. Full suite 2032/2033; the only failure is the pre-existing
+  fetch-retry timeout. Repository tsc and scoped ESLint pass.
+- Author: Copilot agent. Takes effect only after a separately approved deployment.
+
 ### 2026-09-14 - deployed, uncommitted - Safety batch schema-checked release
 
 - Approval: user authorised safety batch deployment with schema/client checks

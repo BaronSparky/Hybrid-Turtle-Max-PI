@@ -17,7 +17,7 @@ function makeCandidate(overrides: Partial<ScanCandidate> = {}): ScanCandidate {
     technicals: {
       currentPrice: 101, ma200: 80, adx: 30, plusDI: 25, minusDI: 15, atr: 3,
       atr20DayAgo: 3, atrSpiking: false, medianAtr14: 3, atrPercent: 3,
-      twentyDayHigh: 100, efficiency: 50, relativeStrength: 10, volumeRatio: 1.2, failedBreakoutAt: null,
+      twentyDayHigh: 100, efficiency: 50, relativeStrength: 60, volumeRatio: 1.2, failedBreakoutAt: null,
     },
     filterResults: {
       priceAboveMa200: true, adxAbove20: true, plusDIAboveMinusDI: true,

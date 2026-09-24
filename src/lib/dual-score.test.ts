@@ -375,6 +375,24 @@ describe('normaliseRow', () => {
     expect(row.rs_vs_benchmark_pct).toBe(3);
   });
 
+  it("keeps small RS percentages unchanged when rsUnits is 'percent'", () => {
+    // Regression: DB/snapshot rows are already in percent. A stock 0.4% ahead
+    // of SPY must not become +40% (full RS credit), nor -0.4% become -40%.
+    const ahead = normaliseRow({ ticker: 'A', rs_vs_benchmark_pct: 0.4 }, { rsUnits: 'percent' });
+    const behind = normaliseRow({ ticker: 'B', rs_vs_benchmark_pct: -0.4 }, { rsUnits: 'percent' });
+    expect(ahead.rs_vs_benchmark_pct).toBe(0.4);
+    expect(behind.rs_vs_benchmark_pct).toBe(-0.4);
+    // rsScore = 15 * clamp((rs + 5) / 20): 0.4% → 4.05, -0.4% → 3.45
+    expect(computeBQS(ahead).bqs_rs).toBeCloseTo(4.05, 2);
+    expect(computeBQS(behind).bqs_rs).toBeCloseTo(3.45, 2);
+  });
+
+  it("leaves RS values outside ±1 unchanged in both modes", () => {
+    expect(normaliseRow({ ticker: 'T', rs_vs_benchmark_pct: 5 }).rs_vs_benchmark_pct).toBe(5);
+    expect(normaliseRow({ ticker: 'T', rs_vs_benchmark_pct: 5 }, { rsUnits: 'percent' }).rs_vs_benchmark_pct).toBe(5);
+    expect(normaliseRow({ ticker: 'T', rs_vs_benchmark_pct: -3 }, { rsUnits: 'percent' }).rs_vs_benchmark_pct).toBe(-3);
+  });
+
   it('uses ticker as name fallback', () => {
     const row = normaliseRow({ ticker: 'AAPL', name: '' });
     expect(row.name).toBe('AAPL');

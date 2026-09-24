@@ -671,7 +671,7 @@ describe('auto-trade: recorded session flow', () => {
       technicals: {
         currentPrice: 100.4, ma200: 80, adx: 30, plusDI: 25, minusDI: 15, atr: 2,
         atr20DayAgo: 2, atrSpiking: false, medianAtr14: 2, atrPercent: 2,
-        twentyDayHigh: 99.8, efficiency: 50, relativeStrength: 10, volumeRatio: 1.2, failedBreakoutAt: null,
+        twentyDayHigh: 99.8, efficiency: 50, relativeStrength: 60, volumeRatio: 1.2, failedBreakoutAt: null,
       },
       filterResults: {
         priceAboveMa200: true, adxAbove20: true, plusDIAboveMinusDI: true,

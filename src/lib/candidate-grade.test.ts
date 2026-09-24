@@ -35,7 +35,7 @@ function makeCandidate(overrides: Partial<ScanCandidate> = {}): ScanCandidate {
       atrPercent: 1.7,
       twentyDayHigh: 182,
       efficiency: 55,
-      relativeStrength: 8,
+      relativeStrength: 60,
       volumeRatio: 1.3,
       failedBreakoutAt: null,
     },
@@ -158,6 +158,28 @@ describe('candidate-grade: B_GRADE_WATCH', () => {
       BULLISH_GREEN,
     );
     expect(result.grade).toBe('B_GRADE_WATCH');
+  });
+
+  it('lagging SPY (RS below 50 on the 0–100 scale) → B_GRADE_WATCH', () => {
+    // Regression: the gate used to be RS >= 0, which can never fail on the
+    // scan's 0–100 scale (50 = level with SPY).
+    const result = classifyCandidate(
+      makeCandidate({ technicals: { ...makeCandidate().technicals, relativeStrength: 35 } }),
+      BULLISH_GREEN,
+    );
+    expect(result.grade).toBe('B_GRADE_WATCH');
+    const rs = result.checks.find(c => c.name === 'relativeStrength');
+    expect(rs?.passed).toBe(false);
+    expect(rs?.detail).toContain('50 = level with SPY');
+  });
+
+  it('RS exactly level with SPY (50) still qualifies for A_GRADE_BUY', () => {
+    const result = classifyCandidate(
+      makeCandidate({ technicals: { ...makeCandidate().technicals, relativeStrength: 50 } }),
+      BULLISH_GREEN,
+    );
+    expect(result.grade).toBe('A_GRADE_BUY');
+    expect(DEFAULT_GRADE_THRESHOLDS.minRelativeStrength).toBe(50);
   });
 
   it('WATCH status → B_GRADE_WATCH', () => {

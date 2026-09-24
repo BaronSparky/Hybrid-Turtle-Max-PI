@@ -79,7 +79,7 @@ export async function GET() {
         dual_regime_aligned: st.dualRegimeAligned,
         bis_score: st.bisScore,
         currency: st.currency,
-      });
+      }, { rsUnits: 'percent' });
       const scored = scoreRow(row);
       return {
         ticker: st.ticker,

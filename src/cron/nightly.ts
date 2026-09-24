@@ -1855,7 +1855,7 @@ async function runNightlyProcess() {
             weekly_adx: st.weeklyAdx, vol_regime: st.volRegime,
             dual_regime_aligned: st.dualRegimeAligned, bis_score: st.bisScore,
             currency: st.currency,
-          });
+          }, { rsUnits: 'percent' });
           return scoreRow(row);
         });
         const sbResult = await saveScoreBreakdowns(

@@ -3,7 +3,7 @@
  * Consumed by: scan API route, auto-trade.ts, TodayDirectiveCard, CandidateTable
  * Consumes: @/types (ScanCandidate, CandidateStatus)
  * Risk-sensitive: NO — classification only, does not execute trades or bypass gates
- * Last modified: 2026-04-26
+ * Last modified: 2026-09-24
  * Notes: Pure function — no DB, no side effects. Takes a candidate + context, returns a grade.
  *        Auto-trade uses grade to prefer A_GRADE_BUY and skip BLOCKED/C_GRADE.
  *        Thresholds are configurable via GRADE_THRESHOLDS export.
@@ -50,7 +50,12 @@ export interface GradeThresholds {
   minBQS: number;
   /** Minimum volume ratio for A-grade (default 0.8) */
   minVolumeRatio: number;
-  /** Minimum relative strength for A-grade (default 0) */
+  /**
+   * Minimum relative strength for A-grade (default 50). The scan supplies
+   * technicals.relativeStrength on a 0–100 scale where 50 = level with SPY over
+   * 20 days, so 50 means "not lagging SPY". The previous default of 0 could
+   * never fail on that scale.
+   */
   minRelativeStrength: number;
 }
 
@@ -59,7 +64,7 @@ export const DEFAULT_GRADE_THRESHOLDS: GradeThresholds = {
   maxFWS: 30,
   minBQS: 55,
   minVolumeRatio: 0.8,
-  minRelativeStrength: 0,
+  minRelativeStrength: 50,
 };
 
 // ── Context required for grading ────────────────────────────
@@ -270,7 +275,7 @@ export function classifyCandidate(
   checks.push({
     name: 'relativeStrength',
     passed: rsOk,
-    detail: `RS ${rs.toFixed(1)}% ${rsOk ? '≥' : '<'} ${thresholds.minRelativeStrength}%`,
+    detail: `RS ${rs.toFixed(1)} ${rsOk ? '≥' : '<'} ${thresholds.minRelativeStrength} (0–100 scale, 50 = level with SPY)`,
   });
 
   // 13. ATR spike (soft check — doesn't block, but demotes from A to B)

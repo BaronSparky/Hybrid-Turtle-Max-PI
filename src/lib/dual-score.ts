@@ -465,10 +465,20 @@ const NUMERIC_COLS: string[] = [
   'hurst_exponent',
 ];
 
+export interface NormaliseOptions {
+  /**
+   * 'auto' (default, CSV imports): RS values strictly inside ±1 are assumed to
+   * be decimal fractions and multiplied by 100.
+   * 'percent': the source already supplies percentages (snapshot-sync / DB rows),
+   * so values such as 0.4 (= 0.4%) are kept as-is instead of becoming 40%.
+   */
+  rsUnits?: 'auto' | 'percent';
+}
+
 /**
  * Normalise a raw CSV row (any column names) into a canonical SnapshotRow.
  */
-export function normaliseRow(raw: Record<string, unknown>): SnapshotRow {
+export function normaliseRow(raw: Record<string, unknown>, options: NormaliseOptions = {}): SnapshotRow {
   const mapped: Record<string, unknown> = {};
 
   // apply column mapping
@@ -508,7 +518,7 @@ export function normaliseRow(raw: Record<string, unknown>): SnapshotRow {
   // Values from snapshot-sync already come as percentages (e.g. 3 = 3%),
   // so only convert values clearly < 1 in absolute terms.
   const rsVal = safeNum(mapped.rs_vs_benchmark_pct);
-  if (Math.abs(rsVal) > 0 && Math.abs(rsVal) < 1) {
+  if (options.rsUnits !== 'percent' && Math.abs(rsVal) > 0 && Math.abs(rsVal) < 1) {
     mapped.rs_vs_benchmark_pct = rsVal * 100;
   }
 
