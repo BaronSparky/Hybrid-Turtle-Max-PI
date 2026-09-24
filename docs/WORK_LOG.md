@@ -11,6 +11,58 @@ wrong without it.
 
 ---
 
+## 2026-09-24 - RS unit bugs fixed locally (not deployed)
+
+User approved fixing the two RS bugs found by the score-gate review. This entry
+supersedes the "not fixed" note in the entry below.
+
+- `dual-score.ts` (sacred): `normaliseRow` gains an opt-in `rsUnits: 'percent'`.
+  The nightly ScoreBreakdown (read by auto-trade) and both plan allocation routes
+  now pass it. A ±1% RS is no longer inflated ×100. CSV imports keep the old
+  `'auto'` heuristic. No weights or formulas changed.
+- `candidate-grade.ts`: `minRelativeStrength` default 0 → 50. On the scan's
+  0-100 scale, 50 means level with SPY, so A-grade now rejects laggards; the old
+  check could never fail. The detail text states the scale.
+- Test fixtures using percent-style RS (8/10) now use 60. New regression tests
+  cover both fixes. Full suite 2032/2033, with only the known fetch-retry
+  failure. tsc and scoped ESLint pass.
+- Live effect requires a separate deployment approval. Expect small NCS shifts
+  for near-SPY RS stocks and a small drop in A-grade candidates that lag SPY.
+  Details: [sacred-file log](SACRED_FILE_CHANGES.md).
+
+---
+
+## 2026-09-24 - Score-gate backtest: NCS/BQS/FWS gates add no measurable edge
+
+User asked for a strategy-effectiveness review and then for changes that could be
+made now. Only research code was added. No live source, thresholds, settings,
+broker state or deployment changed.
+Report: [Score-gate backtest](research/SCORE-GATE-BACKTEST-2026-09-24.md).
+
+- New `scripts/backtest-score-gates.ts` rebuilds nightly snapshot rows from stored
+  bars and scores them with the production `scoreRow()`. It replays LIVE stops at
+  next open with 50 bps costs. VWRL, earnings and cluster penalties are not
+  reproducible and are documented as such.
+- Bullish-regime breakouts passing all A-grade score gates averaged +0.068R to
+  +0.076R. Failures averaged +0.089R to +0.099R, across three parity variants.
+  Top-2 by NCS versus the same-day average: ~0 before 2025, negative in 2025+.
+- An earlier review-session factor study (not committed) found the strongest
+  candidates are breakouts closing 0.8-1.2 ATR above trigger, which live blocks as
+  WAIT_PULLBACK, and higher ATR% names, which the BQS volatility-health score
+  penalises. Evidence for 20-day run-up is weaker. Live rankScore and sleeve
+  priority did not generalise after 2024. These are hypotheses, not approved changes.
+- Code observations, not fixed: `normaliseRow()` multiplies RS inside ±1% by 100,
+  and the candidate-grade `relativeStrength >= 0` check can never fail on the
+  0-100 scale.
+- Any gate, ranking, extension or volatility change is a live behaviour change in
+  sacred or risk-sensitive files. It needs explicit approval plus a new dated
+  shadow protocol; the 2025+ period must not be used for tuning.
+
+Verified: 8 new unit tests, repository `tsc`, ESLint on the new files, and three
+full read-only snapshot runs.
+
+---
+
 ## 2026-09-14 - Safety batch deployed after schema/client compatibility checks
 
 User authorised deployment with schema/client compatibility checked first.
