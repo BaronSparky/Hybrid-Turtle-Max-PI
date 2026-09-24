@@ -29,6 +29,30 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-09-24 - d8d03fb, deployed - RS unit fixes installed on the Pi
+
+- Approval: user asked to deploy, commit and push.
+- Installed at 15:21:07 BST in an idle window, with no job running and all 4
+  slots filled (AEM, ATRC, HALO, PLTR). The next auto-trade session was 17:00.
+  PC-built Next build d8FJvTcOPGu2spe2qmvGc (disposable schema DB, automation
+  and Telegram disabled) replaced 2f3RmPU9qeT-o8XvVeSen. The five runtime
+  sources went in with it: dual-score.ts, candidate-grade.ts, nightly.ts and
+  both plan allocation routes.
+- Pre-deploy drift check across 840 tracked runtime/config files: the only
+  runtime differences between PC HEAD and the Pi were these five files.
+- Verified: all 1137 manifest hashes matched after install; heartbeat HTTP 200;
+  service active. Protected files (.env, schema, dependency files, other sacred
+  sources) and crontab were unchanged, and so were open positions, stops,
+  TradeLog/StopHistory/migration counts and risk profile/operating mode. An
+  on-Pi Node 20 smoke run confirmed percent-mode RS, auto-mode CSV conversion
+  and minRelativeStrength 50.
+- Rollback and evidence: `/home/nigel/rsfix-release-20260924-d8FJvTcOPGu2spe2qmvGc/`
+  (build-before, source-before, baseline/after, staged bundle). Stop the engine
+  while cron is idle, restore both, then start. Never restore DB or .env.
+- Operational acceptance pending: tonight's 21:30 nightly ScoreBreakdown is the
+  first run with corrected RS; the next auto-trade session with a free slot is
+  the first run using the RS >= 50 gate.
+
 ### 2026-09-24 - uncommitted, not deployed - RS unit fixes (dual-score normaliseRow, candidate-grade RS gate)
 
 - Approval: user asked to fix both bugs found in the 24 September review.

@@ -11,6 +11,26 @@ wrong without it.
 
 ---
 
+## 2026-09-24 - RS fixes deployed, all prior work committed and pushed
+
+User asked to deploy, commit and push. This supersedes the "not deployed" and
+"uncommitted" statements in earlier entries.
+
+- Commits: 0f097fd (7 Sep research backtests/replay), 2a2bb04 (14 Sep decision
+  logging and safety batch, already live), d8d03fb (RS fixes), 86f1a2b
+  (score-gate research), plus this docs record. Prior uncommitted work is now
+  in history.
+- Deployed build d8FJvTcOPGu2spe2qmvGc at 15:21:07 BST with the five RS-fix
+  runtime files. A drift check first confirmed the Pi runtime otherwise matched
+  HEAD. Hashes, heartbeat, protected files, crontab, positions and DB counts
+  were verified; details and rollback are in
+  [sacred-file log](SACRED_FILE_CHANGES.md).
+- Still to observe: the 21:30 nightly ScoreBreakdown with corrected RS, and the
+  first entry session with a free slot applying the RS >= 50 gate. All four
+  slots were full at deployment, so no immediate entry behaviour changed.
+
+---
+
 ## 2026-09-24 - RS unit bugs fixed locally (not deployed)
 
 User approved fixing the two RS bugs found by the score-gate review. This entry
