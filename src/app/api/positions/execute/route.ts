@@ -21,6 +21,8 @@ import { assertSubmissionAllowed, SafetyControlError } from '../../../../../pack
 import { runPreExecutionDryRun } from '@/lib/pre-execution-dry-run';
 import { getMarketRegime } from '@/lib/market-data';
 import { decryptField } from '@/lib/crypto';
+import { clearScanCache } from '@/lib/scan-cache';
+import { clearModulesCache } from '@/lib/modules-cache';
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -290,6 +292,7 @@ export async function POST(request: NextRequest) {
         const regime = await getMarketRegime().catch(() => undefined);
         const dryRun = await runPreExecutionDryRun({
           userId: resolvedUserId,
+          stockId: resolvedStockId,
           ticker,
           entryPrice,
           currentPrice,
@@ -303,8 +306,8 @@ export async function POST(request: NextRequest) {
           dualScoreAction,
         });
 
-        if (!dryRun.passed) {
-          const failureMsg = dryRun.summary;
+        if (!dryRun.passed || !dryRun.execution) {
+          const failureMsg = dryRun.passed ? 'Authoritative execution assessment is unavailable.' : dryRun.summary;
           await logExecution({
             ticker, phase: 'DRY_RUN_FAIL', requestBody: JSON.stringify(body),
             accountType, error: failureMsg,
@@ -315,6 +318,13 @@ export async function POST(request: NextRequest) {
             dryRunChecks: dryRun.checks,
             hardFailures: dryRun.hardFailures,
           });
+          controller.close();
+          return;
+        }
+
+        const execution = dryRun.execution;
+        if (execution.stockId !== resolvedStockId || execution.t212Ticker !== resolvedT212Ticker) {
+          send('error', { error: 'Instrument mapping changed during assessment. Review and retry.', phase: 'SAFETY_ABORT' });
           controller.close();
           return;
         }
@@ -330,6 +340,21 @@ export async function POST(request: NextRequest) {
             accountType, error: msg,
           });
           send('error', { error: msg, phase: 'CLIENT_ERROR' });
+          controller.close();
+          return;
+        }
+
+        let brokerQuantityBefore: number;
+        try {
+          const holdings = await client.getPositions();
+          brokerQuantityBefore = holdings.find(holding => holding.instrument.ticker === resolvedT212Ticker)?.quantity ?? 0;
+          if (!Number.isFinite(brokerQuantityBefore) || brokerQuantityBefore !== 0) {
+            send('error', { error: 'The broker already holds this instrument. Reconcile it before another entry.', phase: 'BROKER_POSITION_EXISTS', critical: true });
+            controller.close();
+            return;
+          }
+        } catch {
+          send('error', { error: 'Broker holdings could not be verified. No order submitted.', phase: 'BROKER_PREFLIGHT_FAILED', critical: false });
           controller.close();
           return;
         }
@@ -389,8 +414,31 @@ export async function POST(request: NextRequest) {
         let filledOrder: T212PendingOrder | null = null;
         let filledQuantity = 0;
         let filledPrice = 0;
+        let remainderConfirmedClosed = false;
+        let terminalFillReported = false;
         const MAX_POLLS = 20;
         const POLL_INTERVAL_MS = 3000;
+
+        const observeOrder = (order: T212PendingOrder) => {
+          if (Number.isFinite(order.filledQuantity) && order.filledQuantity > 0 && order.filledQuantity >= filledQuantity) {
+            filledOrder = order;
+            filledQuantity = order.filledQuantity;
+            filledPrice = order.filledValue > 0 ? order.filledValue / order.filledQuantity : entryPrice;
+          }
+          if (['FILLED', 'CANCELLED', 'REJECTED'].includes(order.status)) remainderConfirmedClosed = true;
+          if (order.status === 'FILLED') terminalFillReported = true;
+        };
+        const observeHoldings = async () => {
+          const holdings = await client.getPositions();
+          const holding = holdings.find(position => position.instrument.ticker === resolvedT212Ticker);
+          const acquired = Math.max(0, (holding?.quantity ?? 0) - brokerQuantityBefore);
+          if (holding && Number.isFinite(acquired) && acquired > 0 && acquired >= filledQuantity &&
+              Number.isFinite(holding.averagePricePaid) && holding.averagePricePaid > 0) {
+            filledQuantity = acquired;
+            filledPrice = holding.averagePricePaid;
+            filledOrder = buyOrder;
+          }
+        };
 
         for (let attempt = 1; attempt <= MAX_POLLS; attempt++) {
           await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
@@ -408,16 +456,8 @@ export async function POST(request: NextRequest) {
               accountType,
             });
 
-            // Check if filled — T212 returns filledQuantity > 0 when (partially) filled
-            if (order.filledQuantity > 0 && order.filledQuantity >= quantity * 0.99) {
-              filledOrder = order;
-              filledQuantity = order.filledQuantity;
-              // Approximate fill price from filledValue / filledQuantity
-              filledPrice = order.filledValue > 0 && order.filledQuantity > 0
-                ? order.filledValue / order.filledQuantity
-                : entryPrice;
-              break;
-            }
+            observeOrder(order);
+            if (filledQuantity > 0 || remainderConfirmedClosed) break;
 
             updatePhase(1, {
               status: 'running',
@@ -428,14 +468,8 @@ export async function POST(request: NextRequest) {
             if (err instanceof Trading212Error && err.statusCode === 404) {
               // Order filled and no longer pending — check positions for the fill
               try {
-                const positions = await client.getPositions();
-                const pos = positions.find(p => p.instrument.ticker === t212Ticker);
-                if (pos) {
-                  filledQuantity = pos.quantity;
-                  filledPrice = pos.averagePricePaid;
-                  filledOrder = buyOrder; // Use the original order reference
-                  break;
-                }
+                await observeHoldings();
+                if (filledQuantity > 0) break;
               } catch {
                 // Fall through to timeout
               }
@@ -443,6 +477,41 @@ export async function POST(request: NextRequest) {
             // Log but don't abort — keep polling
             console.warn(`[Execute] Poll attempt ${attempt} error:`, (err as Error).message);
           }
+        }
+
+        let cancellationError: string | null = null;
+        if (filledQuantity < quantity - 1e-8 && !remainderConfirmedClosed) {
+          try {
+            await client.cancelOrder(buyOrder.id);
+            await logExecution({
+              ticker, phase: 'BUY_CANCELLED', orderId: String(buyOrder.id),
+              requestBody: JSON.stringify({ orderId: buyOrder.id, reason: 'unfilled-remainder' }),
+              responseStatus: 200, accountType,
+            });
+          } catch (error) {
+            cancellationError = error instanceof Error ? error.message : 'Cancellation failed';
+            await logExecution({
+              ticker, phase: 'BUY_CANCEL_FAILED', orderId: String(buyOrder.id),
+              requestBody: JSON.stringify({ orderId: buyOrder.id }), accountType, error: cancellationError,
+            });
+          }
+        }
+        if (filledQuantity < quantity - 1e-8) {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try { observeOrder(await client.getOrder(buyOrder.id)); } catch {}
+            try { await observeHoldings(); } catch {}
+            if (filledQuantity >= quantity - 1e-8 || (remainderConfirmedClosed && (filledQuantity > 0 || !terminalFillReported))) break;
+            if (attempt < 2) await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+          }
+        }
+
+        const reconciliationRequired = (filledQuantity < quantity - 1e-8 && !remainderConfirmedClosed) ||
+          (terminalFillReported && filledQuantity === 0);
+        if (reconciliationRequired && filledQuantity > 0) {
+          send('phase', {
+            phases, currentPhase: 1, critical: true,
+            warning: `Protecting ${filledQuantity} confirmed shares, but the remaining buy is not confirmed closed. Check order ${buyOrder.id} immediately.${cancellationError ? ` ${cancellationError}` : ''}`,
+          });
         }
 
         if (!filledOrder || filledQuantity === 0) {
@@ -466,7 +535,7 @@ export async function POST(request: NextRequest) {
           send('error', {
             error: `Buy order ${buyOrder.id} placed but fill not confirmed after ${MAX_POLLS * POLL_INTERVAL_MS / 1000}s. Check the T212 app. Do NOT manually place a stop until the fill is confirmed.`,
             phase: 'BUY_TIMEOUT',
-            critical: false,
+            critical: reconciliationRequired,
             orderId: buyOrder.id,
           });
           controller.close();
@@ -553,66 +622,58 @@ export async function POST(request: NextRequest) {
         }
 
         // ════════════════════════════════════════════════════
-        //  PHASE D: Create DB Position (reuse existing POST logic)
+        //  PHASE D: Record the confirmed broker fill
         // ════════════════════════════════════════════════════
 
         updatePhase(3, { status: 'running' });
 
         try {
-          // Call the existing position creation endpoint internally
-          const positionResponse = await fetch(new URL('/api/positions', request.url), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              userId: resolvedUserId,
-              stockId: resolvedStockId,
-              entryPrice: filledPrice,
-              shares: filledQuantity,
-              stopLoss: stopPrice,
-              atrAtEntry,
-              adxAtEntry,
-              scanStatus,
-              bqsScore,
-              fwsScore,
-              ncsScore,
-              dualScoreAction,
-              rankScore,
-              entryType: entryType || 'BREAKOUT',
-              plannedEntry: entryPrice,
-              accountType,
+          const observedAt = new Date();
+          const initialRisk = filledPrice - stopPrice;
+          const positionData = await prisma.$transaction(async (transaction) => {
+            const position = await transaction.position.create({ data: {
+              userId: resolvedUserId, stockId: resolvedStockId, t212Ticker: resolvedT212Ticker,
+              entryPrice: filledPrice, entryDate: observedAt, shares: filledQuantity,
+              stopLoss: stopPrice, currentStop: stopPrice, initialRisk,
+              entry_price: filledPrice, initial_stop: stopPrice, initial_R: initialRisk,
+              atr_at_entry: atrAtEntry ?? null, profile_used: execution.riskProfile,
+              entry_type: entryType || 'BREAKOUT', entryTrigger: entryTrigger ?? null,
+              protectionLevel: 'INITIAL', source: 'manual', accountType,
               notes: notes || `T212 auto-execute: Order ${buyOrder.id}`,
-            }),
+            } });
+            try {
+              await transaction.tradeLog.create({ data: {
+                userId: resolvedUserId, positionId: position.id, ticker: execution.ticker,
+                tradeDate: observedAt, tradeType: 'ENTRY', decision: 'TAKEN',
+                entryPrice: filledPrice, initialStop: stopPrice, initialR: initialRisk, shares: filledQuantity,
+                positionSizeGbp: filledQuantity * filledPrice * execution.fxToGbp,
+                atrAtEntry: atrAtEntry ?? null, adxAtEntry: adxAtEntry ?? null,
+                scanStatus: scanStatus ?? null, bqsScore: bqsScore ?? null,
+                fwsScore: fwsScore ?? null, ncsScore: ncsScore ?? null,
+                dualScoreAction: dualScoreAction ?? null, rankScore: rankScore ?? null, regime,
+                plannedEntry: entryPrice, actualFill: filledPrice,
+                slippagePct: ((filledPrice - entryPrice) / entryPrice) * 100,
+                decisionPrice: execution.decisionPrice, decisionAt: execution.decisionAt,
+                brokerSlippagePct: ((filledPrice - execution.decisionPrice) / execution.decisionPrice) * 100,
+                entryExtensionPct: entryTrigger ? ((execution.decisionPrice - entryTrigger) / entryTrigger) * 100 : null,
+                fillTime: observedAt, t212OrderId: String(buyOrder.id), t212Ticker: resolvedT212Ticker,
+              } });
+            } catch (error) {
+              console.warn('Confirmed manual fill saved without a complete TradeLog', { positionId: position.id, error });
+            }
+            return position;
           });
-
-          const positionData = await positionResponse.json();
-
-          if (!positionResponse.ok) {
-            const errMsg = positionData.message || positionData.error || 'Failed to create DB position';
-
-            await logExecution({
-              ticker, phase: 'DB_POSITION_FAILED',
-              orderId: String(buyOrder.id),
-              requestBody: JSON.stringify({ filledPrice, filledQuantity, stopPrice }),
-              responseStatus: positionResponse.status,
-              responseBody: JSON.stringify(positionData),
-              accountType, error: errMsg,
-            });
-
-            updatePhase(3, { status: 'failed', message: errMsg });
-            send('error', {
-              error: `Position record failed to save. The trade IS live on T212. Create manually: ${filledQuantity} shares @ ${filledPrice.toFixed(4)}, stop @ ${stopPrice.toFixed(4)}`,
-              phase: 'DB_POSITION_FAILED',
-              critical: true,
-              orderId: buyOrder.id,
-            });
-            controller.close();
-            return;
-          }
+          clearScanCache();
+          clearModulesCache();
 
           await logExecution({
             ticker, phase: 'COMPLETE',
             orderId: String(buyOrder.id),
-            requestBody: JSON.stringify({ positionId: positionData.id }),
+            requestBody: JSON.stringify({
+              positionId: positionData.id, decisionPrice: execution.decisionPrice,
+              decisionAt: execution.decisionAt, filledPrice, filledQuantity, reconciliationRequired,
+              cancellationError,
+            }),
             responseStatus: 201,
             responseBody: JSON.stringify(positionData),
             stopPrice,
@@ -630,8 +691,8 @@ export async function POST(request: NextRequest) {
             phases,
             position: {
               id: positionData.id,
-              ticker,
-              t212Ticker,
+              ticker: execution.ticker,
+              t212Ticker: resolvedT212Ticker,
               filledQuantity,
               filledPrice,
               stopPrice,
@@ -640,6 +701,7 @@ export async function POST(request: NextRequest) {
             },
             // Flag if stop placement failed (phases[2].status === 'failed')
             stopFailed: phases[2].status === 'failed',
+            reconciliationRequired,
           });
 
         } catch (err) {

@@ -4,13 +4,24 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 const mockHealthCheckFindFirst = vi.fn();
 const mockHeartbeatFindFirst = vi.fn();
 const mockUserFindUnique = vi.fn();
+const mockStockFindUnique = vi.fn();
+const mockPositionFindMany = vi.fn();
+const mockGetBatchPrices = vi.fn();
+const mockNormalizePrices = vi.fn();
 
 vi.mock('./prisma', () => ({
   default: {
     healthCheck: { findFirst: (...args: unknown[]) => mockHealthCheckFindFirst(...args) },
     user: { findUnique: (...args: unknown[]) => mockUserFindUnique(...args) },
     heartbeat: { findFirst: (...args: unknown[]) => mockHeartbeatFindFirst(...args) },
+    stock: { findUnique: (...args: unknown[]) => mockStockFindUnique(...args) },
+    position: { findMany: (...args: unknown[]) => mockPositionFindMany(...args) },
   },
+}));
+
+vi.mock('./market-data', () => ({
+  getBatchPrices: (...args: unknown[]) => mockGetBatchPrices(...args),
+  normalizeBatchPricesToGBP: (...args: unknown[]) => mockNormalizePrices(...args),
 }));
 
 // Mock safety-controls (kill switch)
@@ -46,6 +57,11 @@ const baseInput: DryRunInput = {
 };
 
 function setupDefaults() {
+  mockStockFindUnique.mockResolvedValue({ id: 'aapl', ticker: 'AAPL', t212Ticker: 'AAPL_US_EQ', currency: 'USD', sleeve: 'CORE', sector: 'Technology', cluster: 'Technology' });
+  mockPositionFindMany.mockResolvedValue([]);
+  mockGetBatchPrices.mockResolvedValue({ AAPL: 150 });
+  mockNormalizePrices.mockImplementation(async (prices: Record<string, number>) =>
+    Object.fromEntries(Object.entries(prices).map(([ticker, price]) => [ticker, price * 0.75])));
   mockGetKillSwitchSettings.mockResolvedValue({
     disableAllSubmissions: false,
     disableAutomatedSubmissions: false,
@@ -92,6 +108,99 @@ describe('pre-execution-dry-run', () => {
     expect(result.passed).toBe(true);
     expect(result.decision).toBe('DRY_RUN_PASS');
     expect(result.hardFailures).toHaveLength(0);
+  });
+
+  it('blocks a manual request exceeding the account risk budget before submission', async () => {
+    mockUserFindUnique.mockResolvedValue({
+      equity: 250, riskProfile: 'SMALL_ACCOUNT', operatingMode: 'NORMAL',
+      t212Connected: true, t212IsaConnected: false, t212ApiKey: 'test-key', t212IsaApiKey: null,
+    });
+
+    const result = await runPreExecutionDryRun({ ...baseInput, quantity: 1000 });
+
+    expect(result.passed).toBe(false);
+    expect(result.hardFailures.some(check => check.id === 'RISK_GATES')).toBe(true);
+  });
+
+  it('returns the six actual gate results and the valuation used to assess the order', async () => {
+    const result = await runPreExecutionDryRun(baseInput);
+
+    expect(mockGetBatchPrices).toHaveBeenCalledExactlyOnceWith(['AAPL'], true);
+    expect(result.execution).toMatchObject({ ticker: 'AAPL', stockId: 'aapl', fxToGbp: 0.75, decisionPrice: 150 });
+    expect(result.execution?.riskGates).toHaveLength(6);
+    expect(result.execution?.riskGates.every(gate => gate.passed)).toBe(true);
+  });
+
+  it('blocks each portfolio gate using market values instead of old entry costs', async () => {
+    const holding = {
+      id: 'other', stockId: 'other-stock', accountType: 'invest', shares: 1, entryPrice: 1, currentStop: 100,
+      stock: { ticker: 'OTHER', currency: 'USD', sleeve: 'CORE', sector: 'Other', cluster: 'Other' },
+    };
+    const scenarios = [
+      { positions: [{ ...holding, shares: 20, currentStop: 1 }], price: 100, quantity: 10, message: 'Total open risk' },
+      { positions: Array.from({ length: 5 }, (_, index) => ({ ...holding, id: String(index) })), price: 100, quantity: 10, message: 'Open positions: 6/5' },
+      { positions: [{ ...holding, shares: 100 }], price: 100, quantity: 10, message: 'CORE sleeve' },
+      { positions: [{ ...holding, shares: 20, stock: { ...holding.stock, cluster: 'Technology' } }], price: 100, quantity: 10, message: 'Technology cluster' },
+      { positions: [{ ...holding, shares: 30, stock: { ...holding.stock, sector: 'Technology' } }], price: 100, quantity: 10, message: 'Technology sector' },
+      { positions: [], price: 100, quantity: 30, message: 'Position size' },
+    ];
+    for (const scenario of scenarios) {
+      mockPositionFindMany.mockResolvedValue(scenario.positions);
+      mockGetBatchPrices.mockResolvedValue({ AAPL: 150, OTHER: scenario.price });
+      const result = await runPreExecutionDryRun({ ...baseInput, quantity: scenario.quantity });
+
+      expect(result.passed).toBe(false);
+      expect(result.execution).toBeUndefined();
+      expect(result.hardFailures.find(check => check.id === 'RISK_GATES')?.message).toContain(scenario.message);
+    }
+  });
+
+  it('blocks quantity above the fractional risk allowance even when the position cap passes', async () => {
+    const result = await runPreExecutionDryRun({ ...baseInput, quantity: 12.67 });
+
+    expect(result.passed).toBe(false);
+    expect(result.hardFailures.find(check => check.id === 'RISK_GATES')?.message).toContain('floor-sized amount (12.66)');
+  });
+
+  it('excludes HEDGE holdings from risk and position counts', async () => {
+    mockPositionFindMany.mockResolvedValue(Array.from({ length: 8 }, (_, index) => ({
+      id: `hedge-${index}`, stockId: `hedge-stock-${index}`, accountType: 'invest', shares: 10, entryPrice: 100, currentStop: 1,
+      stock: { ticker: 'HEDGE', currency: 'USD', sleeve: 'HEDGE', sector: 'Other', cluster: 'Other' },
+    })));
+    mockGetBatchPrices.mockResolvedValue({ AAPL: 150, HEDGE: 100 });
+
+    expect((await runPreExecutionDryRun(baseInput)).passed).toBe(true);
+  });
+
+  it('blocks an already tracked position instead of recording a duplicate entry', async () => {
+    mockPositionFindMany.mockResolvedValue([{ stockId: 'aapl', accountType: 'invest' }]);
+
+    const result = await runPreExecutionDryRun(baseInput);
+
+    expect(result.passed).toBe(false);
+    expect(mockGetBatchPrices).not.toHaveBeenCalled();
+  });
+
+  it.each([{}, { AAPL: Number.NaN }, { AAPL: 0 }])('blocks unavailable or invalid quote data: %s', async prices => {
+    mockGetBatchPrices.mockResolvedValue(prices);
+
+    expect((await runPreExecutionDryRun(baseInput)).passed).toBe(false);
+  });
+
+  it('blocks if the holdings query or GBP valuation cannot be established', async () => {
+    mockPositionFindMany.mockRejectedValueOnce(new Error('Unavailable'));
+    expect((await runPreExecutionDryRun(baseInput)).passed).toBe(false);
+    mockNormalizePrices.mockResolvedValueOnce({ AAPL: Number.NaN });
+    expect((await runPreExecutionDryRun(baseInput)).passed).toBe(false);
+  });
+
+  it('rejects a below-trigger fresh quote even when the request price claims a breakout', async () => {
+    mockGetBatchPrices.mockResolvedValue({ AAPL: 149 });
+
+    const result = await runPreExecutionDryRun({ ...baseInput, currentPrice: 151, entryTrigger: 150 });
+
+    expect(result.passed).toBe(false);
+    expect(result.hardFailures.find(check => check.id === 'RISK_GATES')?.message).toContain('fresh market price');
   });
 
   it('fails when kill switch is active', async () => {
@@ -253,9 +362,9 @@ describe('pre-execution-dry-run', () => {
     }
   });
 
-  it('returns 14 checks total', async () => {
+  it('returns the existing checks plus portfolio risk validation', async () => {
     const result = await runPreExecutionDryRun(baseInput);
-    expect(result.checks).toHaveLength(14);
+    expect(result.checks).toHaveLength(15);
   });
 
   it('soft warnings do not cause failure', async () => {

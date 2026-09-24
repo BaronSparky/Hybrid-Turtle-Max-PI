@@ -57,8 +57,16 @@ import { getBatchPrices, normalizeBatchPricesToGBP, getFXRate, getMarketRegime }
 import { fetchT212LivePrices } from '@/lib/position-sync';
 import { classifyCandidate, DEFAULT_GRADE_THRESHOLDS, type GradingContext, type CandidateGrade, type GradeThresholds } from '@/lib/candidate-grade';
 import { getLatestScoresByTicker } from '@/lib/score-lookup';
+import {
+  buildEntryDecisionFields,
+  buildDecisionSlate,
+  createAutoTradeEvidence,
+  missingEntryDecisionFields,
+  serializeDecisionEvidence,
+  type AutoTradeEvidence,
+} from '@/lib/auto-trade-evidence';
 import { NO_CHASE_ATR_BOUND } from '@/lib/entry-quality-engine';
-import { RISK_PROFILES, type RiskProfileType, type Sleeve, type MarketRegime, OPERATING_MODES, type OperatingMode } from '@/types';
+import { RISK_PROFILES, getProfileCaps, type RiskProfileType, type Sleeve, type MarketRegime, OPERATING_MODES, type OperatingMode } from '@/types';
 import { decryptField } from '@/lib/crypto';
 import { isTodayMarketHoliday, isEarlyCloseDay } from '@/lib/market-holidays';
 import { createCronLogger } from '@/lib/cron-logger';
@@ -504,6 +512,8 @@ async function executeTrade(
     /** Live quote the decision was made on, for execution instrumentation. */
     decisionPrice?: number;
     decisionAt?: Date;
+    evidenceSessionId?: string;
+    scores?: { ncs: number; bqs: number; fws: number; scoredAt: Date };
   },
   tradeLog?: ReturnType<typeof createCronLogger>
 ): Promise<TradeResult> {
@@ -801,6 +811,9 @@ async function executeTrade(
 
   // ── Phase D: Create DB Position (direct Prisma — no dashboard needed) ──
   let positionId: string | undefined;
+  let tradeLogPersisted = false;
+  const decisionFields = buildEntryDecisionFields(candidate, filledPrice);
+  const missingDecisionFields = missingEntryDecisionFields(decisionFields);
   try {
     const initialRisk = filledPrice - actualStopPrice;
     const regime = await getMarketRegime();
@@ -861,6 +874,9 @@ async function executeTrade(
             atrAtEntry: candidate.atr ?? null,
             adxAtEntry: candidate.adx ?? null,
             rankScore: candidate.rankScore ?? null,
+            ncsScore: candidate.scores?.ncs ?? null,
+            bqsScore: candidate.scores?.bqs ?? null,
+            fwsScore: candidate.scores?.fws ?? null,
             regime,
             plannedEntry: candidate.entryPrice,
             actualFill: filledPrice,
@@ -870,20 +886,11 @@ async function executeTrade(
             // how far price ran before we decided (chase) and how badly the
             // broker filled against the price we saw (true slippage). These
             // split it so execution quality can be judged on its own.
-            decisionPrice: candidate.decisionPrice ?? null,
-            decisionAt: candidate.decisionAt ?? null,
-            limitPrice: candidate.maxEntryPrice ?? null,
-            entryExtensionPct:
-              candidate.decisionPrice && candidate.entryPrice
-                ? ((candidate.decisionPrice - candidate.entryPrice) / candidate.entryPrice) * 100
-                : null,
-            brokerSlippagePct:
-              candidate.decisionPrice && candidate.decisionPrice > 0
-                ? ((filledPrice - candidate.decisionPrice) / candidate.decisionPrice) * 100
-                : null,
+            ...decisionFields,
             fillTime: new Date(),
           },
         });
+        tradeLogPersisted = true;
       } catch (logErr) {
         console.warn('TradeLog create failed (non-blocking)', logErr);
       }
@@ -894,9 +901,28 @@ async function executeTrade(
     positionId = position.id;
     console.log(`    ✓ Position saved (ID: ${positionId.slice(0, 8)}...)`);
 
+    if (!tradeLogPersisted || missingDecisionFields.length > 0) {
+      console.warn('Auto-trade entry evidence incomplete', {
+        sessionId: candidate.evidenceSessionId, ticker, positionId,
+        tradeLogPersisted, missingDecisionFields,
+      });
+    }
+
     await logExecution({
       ticker, phase: 'COMPLETE', orderId: String(buyOrder.id),
-      requestBody: JSON.stringify({ positionId }), responseStatus: 201,
+      requestBody: JSON.stringify({
+        positionId,
+        decisionEvidence: {
+          sessionId: candidate.evidenceSessionId ?? null,
+          ...decisionFields,
+          plannedEntry: candidate.entryPrice,
+          actualFill: filledPrice,
+          shares: filledQuantity,
+          scoredAt: candidate.scores?.scoredAt ?? null,
+          tradeLogPersisted,
+          missingDecisionFields,
+        },
+      }), responseStatus: 201,
       quantity: filledQuantity, accountType, stopPrice: actualStopPrice,
     });
   } catch (err) {
@@ -1058,11 +1084,57 @@ async function sendSessionSummary(
 
 // ── Main Pipeline ────────────────────────────────────────────
 
-async function runAutoTrade(session: Session) {
-  const userId = 'default-user';
-  const log = createCronLogger('auto-trade', { session });
+async function recordUnreportedDecision(
+  status: string,
+  summary: Record<string, unknown>,
+  evidence: AutoTradeEvidence,
+) {
+  evidence.stage = typeof summary.reason === 'string' ? summary.reason : status;
+  try {
+    await prisma.heartbeat.create({ data: {
+      kind: 'AUTO_TRADE', status, details: serializeDecisionEvidence(summary, evidence),
+    } });
+  } catch {
+    console.warn('Auto-trade session evidence could not be persisted', { sessionId: evidence.sessionId });
+  }
+}
 
-  log.info('Auto-trade started', { sessionName: SESSION_CONFIGS[session].name, ukTime: getUKTimeString() });
+export async function runAutoTrade(session: Session) {
+  const evidence = createAutoTradeEvidence({
+    session,
+    maxTradesPerSession: MAX_TRADES_PER_SESSION,
+    gradeThresholds: { ...DEFAULT_GRADE_THRESHOLDS, minVolumeRatio: SESSION_CONFIGS[session].minVolumeRatio },
+    earningsDeferralDays: parseInt(process.env.EARNINGS_DEFERRAL_DAYS || '0', 10),
+    noChaseAtrBound: NO_CHASE_ATR_BOUND,
+  });
+  const log = createCronLogger('auto-trade', { session, sessionId: evidence.sessionId });
+  try {
+    await runAutoTradeSession(session, evidence, log);
+  } catch (error) {
+    evidence.context.failedAtStage = evidence.stage;
+    await recordUnreportedDecision('FAILED', {
+      type: 'auto-trade', session, reason: 'fatal-error',
+      message: error instanceof Error ? error.message : String(error),
+    }, evidence);
+    throw error;
+  }
+}
+
+async function runAutoTradeSession(
+  session: Session,
+  evidence: AutoTradeEvidence,
+  log: ReturnType<typeof createCronLogger>,
+) {
+  const userId = 'default-user';
+  const sessionDetails = (summary: Record<string, unknown>) => {
+    evidence.stage = typeof summary.reason === 'string' ? summary.reason : 'COMPLETED';
+    return serializeDecisionEvidence(summary, evidence);
+  };
+
+  log.info('Auto-trade started', {
+    sessionName: SESSION_CONFIGS[session].name, ukTime: getUKTimeString(),
+    sourceVersion: evidence.sourceVersion.digest, evidenceSchemaVersion: evidence.schemaVersion,
+  });
   console.log('========================================');
   console.log(`[HybridTurtle] Auto-Trade — ${SESSION_CONFIGS[session].name}`);
   console.log(`  Time (UK): ${getUKTimeString()}`);
@@ -1070,10 +1142,12 @@ async function runAutoTrade(session: Session) {
 
   // ── Gate 0: Master enable check (DB setting or env var) ──
   const autoEnabled = await isAutoTradingEnabled();
+  evidence.context.autoEnabled = autoEnabled;
   if (!autoEnabled) {
     log.info('Gate 0 BLOCKED: auto-trading not enabled');
     console.log('  ✗ Auto-trading is not enabled — exiting.');
     console.log('  Enable via Settings > Safety Controls, or set ENABLE_AUTO_TRADING=true in .env');
+    await recordUnreportedDecision('SKIPPED', { type: 'auto-trade', session, reason: 'auto-trading-disabled' }, evidence);
     await prisma.$disconnect();
     return;
   }
@@ -1084,7 +1158,7 @@ async function runAutoTrade(session: Session) {
     log.info('Gate 1 BLOCKED: weekend', { ukDay });
     console.log('  Weekend — skipping.');
     await prisma.heartbeat.create({
-      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: 'weekend' }) },
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: sessionDetails({ type: 'auto-trade', session, reason: 'weekend' }) },
     });
     await prisma.$disconnect();
     return;
@@ -1096,7 +1170,7 @@ async function runAutoTrade(session: Session) {
     log.info('Gate 1a BLOCKED: market holiday', { holiday: holiday?.label });
     console.log(`  Market holiday: ${holiday?.label} — skipping trades (scan-only allowed).`);
     await prisma.heartbeat.create({
-      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: 'market-holiday', holiday: holiday?.label }) },
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: sessionDetails({ type: 'auto-trade', session, reason: 'market-holiday', holiday: holiday?.label }) },
     });
     await prisma.$disconnect();
     return;
@@ -1111,7 +1185,7 @@ async function runAutoTrade(session: Session) {
     console.log(`  Early-close day (${earlyClose} ET) — ${session} session skipped.`);
     await sendTelegramMessage({ text: `📅 Early-close day today (market closes ${earlyClose} ET). The ${session} session is skipped.` });
     await prisma.heartbeat.create({
-      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: 'early-close', closeTime: earlyClose }) },
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: sessionDetails({ type: 'auto-trade', session, reason: 'early-close', closeTime: earlyClose }) },
     });
     await prisma.$disconnect();
     return;
@@ -1120,6 +1194,7 @@ async function runAutoTrade(session: Session) {
   // ── Gate 2: Kill switch check ──
   try {
     await assertSubmissionAllowed({ automated: true });
+    evidence.context.submissionGatePassed = true;
   } catch (err) {
     const msg = err instanceof SafetyControlError ? err.message : 'Safety control blocked';
     log.info('Gate 2 BLOCKED: kill switch', { message: msg });
@@ -1130,7 +1205,7 @@ async function runAutoTrade(session: Session) {
       BK1(AC1.AUTO_TRADE_BLOCKED, `kill-switch:${session}`)
     );
     await prisma.heartbeat.create({
-      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: 'kill-switch', message: msg }) },
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: sessionDetails({ type: 'auto-trade', session, reason: 'kill-switch', message: msg }) },
     });
     await prisma.$disconnect();
     return;
@@ -1139,13 +1214,19 @@ async function runAutoTrade(session: Session) {
   // ── Gate 3: Broker configured check ──
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { riskProfile: true, equity: true, t212Connected: true, t212IsaConnected: true, operatingMode: true },
+    select: {
+      riskProfile: true, equity: true, t212Connected: true, t212IsaConnected: true, operatingMode: true,
+      t212Cash: true, t212LastSync: true, t212IsaCash: true, t212IsaLastSync: true,
+      modelLayerEnabled: true, applyKellyMultiplier: true, rlShadowMode: true,
+    },
   });
   if (!user) {
     console.error('  ✗ User not found');
+    await recordUnreportedDecision('SKIPPED', { type: 'auto-trade', session, reason: 'user-missing' }, evidence);
     await prisma.$disconnect();
     return;
   }
+  evidence.context.account = { ...user, cashSource: 'LAST_STORED_SYNC' };
 
   // ── Gate 3a: Operating mode check ──
   const modeKey = (user.operatingMode || 'NORMAL') as OperatingMode;
@@ -1159,7 +1240,7 @@ async function runAutoTrade(session: Session) {
       BK2(AC2.AUTO_TRADE_BLOCKED, `mode:${modeKey}:${session}`)
     );
     await prisma.heartbeat.create({
-      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: `operating-mode-${modeKey}` }) },
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: sessionDetails({ type: 'auto-trade', session, reason: `operating-mode-${modeKey}` }) },
     });
     await prisma.$disconnect();
     return;
@@ -1174,7 +1255,7 @@ async function runAutoTrade(session: Session) {
       BK3(AC3.AUTO_TRADE_BLOCKED, `no-t212:${session}`)
     );
     await prisma.heartbeat.create({
-      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: 'no-t212-account' }) },
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: sessionDetails({ type: 'auto-trade', session, reason: 'no-t212-account' }) },
     });
     await prisma.$disconnect();
     return;
@@ -1182,11 +1263,12 @@ async function runAutoTrade(session: Session) {
 
   const riskProfile = (user.riskProfile || 'BALANCED') as RiskProfileType;
   const equity = user.equity || 0;
+  evidence.context.risk = { profile: riskProfile, equityGbp: equity, settings: RISK_PROFILES[riskProfile], caps: getProfileCaps(riskProfile) };
 
   if (equity <= 0) {
     console.log('  ✗ Account equity is 0 — exiting.');
     await prisma.heartbeat.create({
-      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: 'zero-equity', equity }) },
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: sessionDetails({ type: 'auto-trade', session, reason: 'zero-equity', equity }) },
     });
     await prisma.$disconnect();
     return;
@@ -1194,11 +1276,14 @@ async function runAutoTrade(session: Session) {
 
   // ── Step 1: Run fresh scan ──
   console.log('\n  [1/4] Running signal scan...');
+  evidence.stage = 'SCANNING';
+  evidence.context.scanStartedAt = new Date().toISOString();
   let scanResult: Awaited<ReturnType<typeof runFullScan>>;
   try {
     scanResult = await runFullScan(userId, riskProfile, equity);
   } catch (err) {
     const msg = (err as Error).message;
+    await recordUnreportedDecision('FAILED', { type: 'auto-trade', session, reason: 'scan-failed', message: msg }, evidence);
     console.error(`  ✗ Scan failed: ${msg}`);
     const { ALERT_CATEGORY: AC4, buildAlertKey: BK4 } = await import('@/lib/alert-categories');
     await sendThrottledTelegramAlert(
@@ -1210,13 +1295,16 @@ async function runAutoTrade(session: Session) {
   }
 
   console.log(`    Regime: ${scanResult.regime} | Scanned: ${scanResult.totalScanned} | READY: ${scanResult.readyCount}`);
+  evidence.context.scanCompletedAt = new Date().toISOString();
+  evidence.context.regime = scanResult.regime;
+  evidence.context.totalScanned = scanResult.totalScanned;
 
   // ── Gate 4: Regime check (scan-only sessions skip this) ──
   if (session !== 'scan' && scanResult.regime !== 'BULLISH') {
     console.log(`  ✗ Regime is ${scanResult.regime} — no new entries allowed.`);
     await sendSessionSummary(userId, session, { regime: scanResult.regime, readyCount: scanResult.readyCount, totalScanned: scanResult.totalScanned }, [], [], [{ ticker: '*', reason: `Regime: ${scanResult.regime}` }]);
     await prisma.heartbeat.create({
-      data: { kind: 'AUTO_TRADE', status: 'OK', details: JSON.stringify({ type: 'auto-trade', session, reason: `regime-${scanResult.regime}`, scanned: scanResult.totalScanned }) },
+      data: { kind: 'AUTO_TRADE', status: 'OK', details: sessionDetails({ type: 'auto-trade', session, reason: `regime-${scanResult.regime}`, scanned: scanResult.totalScanned }) },
     });
     await prisma.$disconnect();
     return;
@@ -1229,11 +1317,12 @@ async function runAutoTrade(session: Session) {
     select: { overall: true, runDate: true },
   });
   const healthGate = evaluateHealthGate(latestHealth, Date.now());
+  evidence.context.health = { record: latestHealth, ...healthGate };
   if (session !== 'scan' && healthGate.block) {
     console.log(`  ✗ ${healthGate.reason} — no new entries.`);
     await sendSessionSummary(userId, session, { regime: scanResult.regime, readyCount: scanResult.readyCount, totalScanned: scanResult.totalScanned }, [], [], [{ ticker: '*', reason: healthGate.reason }]);
     await prisma.heartbeat.create({
-      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: JSON.stringify({ type: 'auto-trade', session, reason: 'health-gate', message: healthGate.reason, scanned: scanResult.totalScanned }) },
+      data: { kind: 'AUTO_TRADE', status: 'SKIPPED', details: sessionDetails({ type: 'auto-trade', session, reason: 'health-gate', message: healthGate.reason, scanned: scanResult.totalScanned }) },
     });
     await prisma.$disconnect();
     return;
@@ -1251,6 +1340,11 @@ async function runAutoTrade(session: Session) {
   const openPositionsExHedge = existingPositions.filter(p => p.stock.sleeve !== 'HEDGE').length;
   const maxPositions = profile.maxPositions;
   const blockedByMaxPositions = openPositionsExHedge >= maxPositions;
+  evidence.context.openPositions = existingPositions.map(position => ({
+    id: position.id, ticker: position.stock.ticker, sleeve: position.stock.sleeve,
+    currency: position.stock.currency, accountType: position.accountType,
+    shares: position.shares, entryPrice: position.entryPrice, currentStop: position.currentStop,
+  }));
 
   // Grade all candidates using the classification module
   const gradingCtx: GradingContext = {
@@ -1293,6 +1387,12 @@ async function runAutoTrade(session: Session) {
     };
   });
 
+  try {
+    evidence.slate = buildDecisionSlate(gradedCandidates, scoresByTicker);
+  } catch {
+    evidence.context.slateCaptureFailed = true;
+  }
+
   // Auto-trade only executes A_GRADE_BUY candidates after confirmed breakout.
   // The explicit price >= entryTrigger check is defense-in-depth so a future
   // grading policy change cannot reintroduce anticipatory entries here.
@@ -1324,13 +1424,19 @@ async function runAutoTrade(session: Session) {
   const decisionPriceByTicker = new Map<string, { price: number; at: Date }>();
   if (session !== 'scan' && readyCandidates.length > 0) {
     const tickers = readyCandidates.map(c => c.ticker);
+    const requestedAt = new Date().toISOString();
     const livePrices = await getBatchPrices(tickers, /* forceRefresh */ true).catch((err) => {
       console.warn(`    [LIVE REVALIDATION] Batch fetch failed: ${(err as Error).message}`);
       return {} as Record<string, number>;
     });
+    const receivedAt = new Date().toISOString();
     for (let i = readyCandidates.length - 1; i >= 0; i--) {
       const c = readyCandidates[i];
       const decision = revalidateLivePrice(c.price, c.entryTrigger, livePrices[c.ticker], c.technicals?.atr);
+      evidence.liveValidation.push({
+        ticker: c.ticker, requestedAt, receivedAt, quoteTimestamp: null,
+        scanPrice: c.price, price: livePrices[c.ticker] ?? null, ...decision,
+      });
       if (decision.action === 'SKIP') {
         liveRevalidationSkipped.push({ ticker: c.ticker, reason: decision.reason });
         readyCandidates.splice(i, 1);
@@ -1373,12 +1479,18 @@ async function runAutoTrade(session: Session) {
     allReady.sort((a, b) => b.rankScore - a.rankScore);
     const allEligible = allReady.map(c => ({ ticker: c.ticker, rankScore: c.rankScore, distancePercent: c.distancePercent }));
 
+    try {
+      evidence.slate = buildDecisionSlate(allReady, new Map(), false);
+    } catch {
+      evidence.context.slateCaptureFailed = true;
+    }
+
     await sendSessionSummary(userId, 'scan', { regime: scanResult.regime, readyCount: scanResult.readyCount, totalScanned: scanResult.totalScanned }, allEligible, [], []);
     await prisma.heartbeat.create({
       data: {
         kind: 'AUTO_TRADE',
         status: 'OK',
-        details: JSON.stringify({
+        details: sessionDetails({
           type: 'auto-trade',
           session: 'scan',
           scanned: scanResult.totalScanned,
@@ -1406,6 +1518,7 @@ async function runAutoTrade(session: Session) {
     const candidateTickers = readyCandidates.slice(0, 5).map(c => c.ticker);
     if (candidateTickers.length > 0) {
       const newsResults = await fetchBatchNewsContext(candidateTickers, 0); // 0 headlines — only need earnings
+      evidence.context.earningsChecked = newsResults.map(news => ({ ticker: news.ticker, earnings: news.earnings }));
       for (const news of newsResults) {
         if (news.earnings.daysUntil !== null && news.earnings.daysUntil <= Math.max(earningsDeferralDays, 5)) {
           const warn = `⚠️ ${news.ticker}: earnings in ${news.earnings.daysUntil} days`;
@@ -1443,6 +1556,8 @@ async function runAutoTrade(session: Session) {
   if (earningsDeferredTickers.size > 0) {
     console.log(`    [EARNINGS DEFERRAL] ${earningsDeferredTickers.size} candidates deferred (${originalReadyCount} → ${readyCandidates.length} remaining)`);
   }
+  evidence.context.earningsDeferredTickers = [...earningsDeferredTickers];
+  evidence.context.executionOrder = readyCandidates.map(candidate => candidate.ticker);
 
   const tradeResults: TradeResult[] = [];
   const skipped: Array<{ ticker: string; reason: string }> = [...liveRevalidationSkipped];
@@ -1505,6 +1620,14 @@ async function runAutoTrade(session: Session) {
       currentPrice: gbpPrice,
     };
   });
+
+  evidence.context.initialPositionsForGates = positionsForGates.map(position => ({ ...position }));
+  evidence.stage = 'PRE_EXECUTION';
+  try {
+    log.info('Auto-trade decision slate', JSON.parse(serializeDecisionEvidence({ type: 'auto-trade', session }, evidence)));
+  } catch {
+    evidence.context.preExecutionLogFailed = true;
+  }
 
   for (let candidateIndex = 0; candidateIndex < readyCandidates.length; candidateIndex++) {
     const candidate = readyCandidates[candidateIndex];
@@ -1574,6 +1697,14 @@ async function runAutoTrade(session: Session) {
       continue;
     }
 
+    const sizingEvidence = {
+      ticker: candidate.ticker, t212Ticker: stock.t212Ticker, currency: stock.currency,
+      sector: stock.sector, cluster: stock.cluster, isaEligible: stock.isaEligible,
+      fxToGbp, shares: sizing.shares, costGbp: sizing.totalCost, riskGbp: sizing.riskDollars,
+      gateResults: [] as ReturnType<typeof validateRiskGates>,
+    };
+    evidence.sizing.push(sizingEvidence);
+
     if (sizing.shares <= 0) {
       skipped.push({ ticker: candidate.ticker, reason: 'Zero shares after sizing' });
       continue;
@@ -1599,6 +1730,7 @@ async function runAutoTrade(session: Session) {
     );
 
     const failedGates = gateResults.filter(g => !g.passed);
+    sizingEvidence.gateResults = gateResults;
     if (failedGates.length > 0) {
       skipped.push({ ticker: candidate.ticker, reason: `Risk gates: ${failedGates.map(g => g.gate).join(', ')}` });
       continue;
@@ -1620,6 +1752,21 @@ async function runAutoTrade(session: Session) {
     tradesAttempted++; // Count the attempt BEFORE calling executeTrade. Even if executeTrade
                        // throws or returns failure, the attempt is spent and counts toward the cap.
 
+    const decisionQuote = decisionPriceByTicker.get(candidate.ticker);
+    const attemptEvidence: Record<string, unknown> = {
+      ticker: candidate.ticker, t212Ticker: stock.t212Ticker, attempt: tradesAttempted,
+      accountType, shares: sizing.shares, entryTrigger: candidate.entryTrigger,
+      plannedStop: candidate.stopPrice, limitPrice: maxEntryPrice,
+      decisionPrice: decisionQuote?.price ?? null, decisionAt: decisionQuote?.at ?? null,
+      attemptStartedAt: new Date().toISOString(), result: null,
+    };
+    evidence.attempts.push(attemptEvidence);
+    try {
+      log.info('Auto-trade decision before submission', { decision: attemptEvidence });
+    } catch {
+      evidence.context.preSubmissionLogFailed = true;
+    }
+
     const result = await executeTrade(userId, {
       stockId: stock.id,
       ticker: candidate.ticker,
@@ -1636,8 +1783,11 @@ async function runAutoTrade(session: Session) {
       adx: candidate.technicals?.adx,
       decisionPrice: decisionPriceByTicker.get(candidate.ticker)?.price,
       decisionAt: decisionPriceByTicker.get(candidate.ticker)?.at,
+      evidenceSessionId: evidence.sessionId,
+      scores: scoresByTicker.get(candidate.ticker),
     }, log);
 
+    attemptEvidence.result = { ...result };
     tradeResults.push(result);
 
     // Send immediate Telegram notification for each trade
@@ -1722,7 +1872,7 @@ async function runAutoTrade(session: Session) {
     data: {
       kind: 'AUTO_TRADE',
       status: heartbeatStatus,
-      details: JSON.stringify({
+      details: sessionDetails({
         type: 'auto-trade',
         session,
         scanned: scanResult.totalScanned,

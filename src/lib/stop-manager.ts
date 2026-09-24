@@ -173,6 +173,10 @@ export async function updateStopLoss(
   reason: string,
   level?: ProtectionLevel
 ): Promise<void> {
+  if (!Number.isFinite(newStop) || newStop <= 0) {
+    throw new StopLossError('Stop-loss must be a finite positive price');
+  }
+
   const position = await prisma.position.findUnique({
     where: { id: positionId },
   });
@@ -200,9 +204,20 @@ export async function updateStopLoss(
   // using the stop value directly gives a correct label (e.g. trailing ATR stops).
   const newLevel = level ?? inferLevelFromStop(newStop, position.entryPrice, position.initialRisk);
 
-  // Atomic: both writes must succeed or neither does
-  await prisma.$transaction([
-    prisma.stopHistory.create({
+  await prisma.$transaction(async (transaction) => {
+    const updated = await transaction.position.updateMany({
+      where: { id: positionId, status: 'OPEN', currentStop: position.currentStop },
+      data: {
+        currentStop: newStop,
+        stopLoss: newStop,
+        protectionLevel: newLevel,
+      },
+    });
+    if (updated.count !== 1) {
+      throw new StopLossError('Position changed before the stop could be saved. Reload before retrying.');
+    }
+
+    await transaction.stopHistory.create({
       data: {
         positionId,
         oldStop: position.currentStop,
@@ -210,16 +225,8 @@ export async function updateStopLoss(
         level: newLevel,
         reason,
       },
-    }),
-    prisma.position.update({
-      where: { id: positionId },
-      data: {
-        currentStop: newStop,
-        stopLoss: newStop,
-        protectionLevel: newLevel,
-      },
-    }),
-  ]);
+    });
+  });
 }
 
 /**

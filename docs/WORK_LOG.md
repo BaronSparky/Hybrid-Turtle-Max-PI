@@ -11,6 +11,229 @@ wrong without it.
 
 ---
 
+## 2026-09-14 - Safety batch deployed after schema/client compatibility checks
+
+User authorised deployment with schema/client compatibility checked first.
+Installed the three approved safety runtime files plus a coherent PC-built
+Next production build at11:56:39BST. BuildID2f3RmPU9qeT-o8XvVeSen replaces
+WOvP_xOXHffZxMwN85ofc. No commit/push/pull, dependency installation, new migration,
+schema/client generation, settings change, scheduled-task edit or test trade.
+
+- All61 generated Prisma model mappings matched between PC and Pi. Every client
+  scalar/enum field has its live DB column, including User.operatingMode. No
+  pending/failed migrations. The fresh-database migration gap from testing is
+  therefore not a blocker for this existing deployment; it is not repaired.
+  Initial metadata comparison was corrected for undefined fields omitted by JSON;
+  explicit-null metadata comparison passed without changing either client.
+- Compared581 runtime/build inputs with the Pi: only the three authorised safety
+  files differed. Prior accounting and decision-logging changes were retained;
+  unrelated research WIP excluded. Build ran on PC with disposable schema and
+  broker/automation disabled. Compilation/typechecking and126 release tests pass.
+- Checksummed bundle is3423257bytes: production .next without cache/trace plus
+  manual execute route, pre-execution-dry-run and stop-manager. All1135 extracted
+  files verified. Guarded idle window; source staged, engine stopped, old build
+  moved aside, matching source/build installed, then ordinary service start.
+- EnginePID136809 active11:56:39BST. HTTP heartbeat200/OK; an empty execution
+  payload returned400 before trading logic. No valid buy/stop command was sent.
+  Post-start checks verified24 protected file hashes, unchanged crontab, all
+  positions, TradeLog/StopHistory counts, risk/settings, schema SQL and migration
+  history. Existing startup checks ran with no schema/migration changes. PIroot
+  bridge/config services retained their pre-release PIDs135973/135974.
+- Earlier logging acceptance also completed:10:30UK-mid job finished10:43:06BST
+  OK,1087scanned/13READY/0eligible/0executed. Schema-v1 evidence/sessionId and
+  complete selected-source hashes present, no capture error or detail omissions.
+  This predates safety deployment; it validates logging, not a safety-batch fill.
+- Rollback and release evidence:
+  /home/nigel/safety-repair-release-20260914-2f3RmPU9qeT-o8XvVeSen/.
+  Contains build-before, source-before, baseline, manifest, installed/verified
+  records and staged bundle. Restore matching old build and three source files
+  while engine stopped and cron idle; never restore DB/.env or prior accounting.
+
+Release details: [Safety deployment](research/CODE-STRUCTURE-REVIEW-2026-09-14.md#safety-batch-deployment).
+Source remains uncommitted. Natural manual-fill/protective-stop and subsequent
+stop-change observation remain operational acceptance; no real trade was created
+to test them. Existing retry-test failure and other review findings remain.
+
+## 2026-09-14 - First safety-repair batch implemented locally
+
+User approved manual execution and atomic stop repairs, beginning with regression
+tests. Five new cases first failed on the reviewed behaviors before production
+edits. Repaired only three runtime files and extended their existing tests;
+no deployment, broker action, live data/settings change or schema migration.
+
+- Manual dry run now enforces existing floor sizing and all6GBP risk gates
+  before submission, using resolved stock/current holding valuations. It blocks
+  missing/invalid quotes, mismatched mapping and already tracked/broker-held
+  instrument cases, rather than relying on post-buy record creation.
+- Manual fills use the authoritative broker ticker consistently. Cancel unfilled
+  remainder, reconcile up to3times, protect observed partial/late fills and
+  explicitly flag uncertain cancellation. Preserve MARKET order and stop price.
+- Record confirmed fills directly in a Prisma transaction instead of self-HTTP;
+  no cookie dependency or second post-fill permission check. Broker ticker/order
+  and decision evidence retained; save failures stay critical, logging best-effort.
+- Sacred stop-manager update is now compare-and-set on OPEN/currentStop, with
+  stop history in the same transaction. A stale caller cannot lower a newly raised
+  stop, a concurrent close prevents the write, and history failure rolls it back.
+  Formula constants and automated entry path are untouched.
+- Verified126focused tests:32preflight,35route,59stop; includes realpreflight to
+  mocked broker integration and5realPrisma/SQLite cases with independent clients.
+  TypeScript and scopedESLint pass. Full isolated suite2020/2021passes; only
+  pre-existing fetch-retry timeout/count expectation fails. No liveintegration.
+- SQLite fixture initially exposed migration/schema drift: User.operatingMode
+  missing after migrate deploy. No production/schema/migration repair bundled.
+  Tests build disposable DBs from current schema via migrate diff + db execute;
+  DB/WAL/SHM removed afterward. Separate migration audit remains needed.
+- Prior research/logging work preserved. Source, tests and docs uncommitted;
+  prior deployed logging release remains installed, not this safety batch.
+
+Files, limitations and release checks:
+[Safety batch detail](research/CODE-STRUCTURE-REVIEW-2026-09-14.md#safety-repair-batch-1)
+and [sacred-file audit](SACRED_FILE_CHANGES.md). Next: review and separately
+authorise deployment; do not alter live rules to manufacture a test trade.
+
+## 2026-09-14 - Broad code/structure review, no runtime edits
+
+User requested a full code scan and improvement recommendations. Reviewed the
+current working tree, including uncommitted research/logging work, without
+editing production source, settings, broker state, schema or deployment.
+Report: [Code/structure review](research/CODE-STRUCTURE-REVIEW-2026-09-14.md).
+
+- Compiler inventory:627TS/TSX sources/~116494lines,137test/support files,
+  138API routes,120components. No cycles in resolved internal value/literal
+  dynamic imports. A structural scan, not a proof of every file or algorithm.
+- Typecheck passes; configured ESLint scans781files with0errors/0warnings.
+  Full suite on a disposable migrated SQLite DB:1992/1993passed across136files.
+  Existing retry-exhaustion failure is realtimer5s timeout plus stale3-attempt
+  expectation versus production5calls. TemporaryDB/WAL/SHM removed afterward.
+- Actual-source network-free VM probes reproduce: manual dry-run accepts size
+  before6riskgates (those run only in post-buy position creation); resolved-ticker
+  404 and partial fills can time out without stop/cancel; self-HTTP persistence
+  lacks auth; concurrent stop calls read100 then commit120/110; FXoutage returns
+  USDGBP0.79 and unsupportedSEKGBP1 without freshness/source status.
+- Source inspection: HTTP nightly directly writes stops unlike scheduled
+  broker-confirmation-first path. General deploy packages dirtyworktree/extracts
+  in place without idlejob guard; Docker starts loopback-only Next behind port
+  mapping. Node20docs/Pi differ from Yahoo runtime22 policy despite engines>=20.
+- Npm audit reports26affectedpackages (5critical/10high/9moderate/2low), including
+  runtime and dev dependencies. No autofix; proposed Prisma8prerelease is not an
+  acceptable blind upgrade. Exploitability not assessed against live system.
+- Recommend preserving modular monolith and strongest current safety functions,
+  converging entry/stop workflows gradually, typedmoney/data freshness, actual
+  integration/concurrency tests and explicitadvisory/scaffold boundaries. Avoid
+  microservices/rewrite or deleting usefulautomation. Python scaffold syntaxOK;
+  editor unresolvedFastAPI/Pydantic not proof of brokenDocker. NoPythonruntime test.
+- Only report and worklog changed; previousWIP preserved. No broker/production
+  calls during review. Recentloggingrelease nextscheduledsession inspection is
+  a separate outstanding acceptance gate, not completed by staticcode review.
+
+Next: user approval for the first safety repair batch, with failing tests before
+code and sacred-file escalation. Do not silently implement review recommendations.
+
+## 2026-09-14 - Decision logging deployed; first scheduled capture pending
+
+User authorised deployment and inspection of the logging-only change. Installed
+exactly two runtime files at09:29:40BST: src/cron/auto-trade.ts and its new
+src/lib/auto-trade-evidence.ts helper. No Git commit/push/pull, application build,
+service restart, database migration, setting change, manual scan or trading
+action was performed. Previous accounting runtime and research WIP preserved.
+
+- Reran99 focused tests before packaging. Archive contains only the two approved
+  files; compressed size about25KiB. SHA256 verified on both machines and exact
+  member bytes checked after extraction and installation. Node20 syntax checks
+  passed before installation. Helper installed first, caller atomically replaced.
+- Deployment guards confirmed expected pre-release cron, absent new helper,
+  no auto-trade process and a window ending before the10:30BST session. Original
+  caller plus baseline and release evidence retained at
+  /home/nigel/decision-logging-release-20260914/. No changes to scheduled jobs.
+- Post-install checks pass for18 protected-file hashes (including risk/stop/
+  selection logic, .env, schema, dependency files, GBP accounting and BUILD_ID),
+  crontab, open holdings, stops and settings. EnginePID133780 and configPID15975
+  unchanged. Installed helper executed on PiNode20 with fetch forbidden; schema,
+  empty slate, source fingerprint and decision-field checks passed in memory.
+- One initial validation assertion correctly detected a separate PIroot bridge
+  restart at09:29:02BST, before installation. Systemd records a clean stop/start;
+  bridge active withPID134853. No service command was sent by this deployment.
+  The exception is recorded, not represented as all services remaining unchanged.
+- Latest actual auto-trade heartbeat remains the08:33:40BST UK session:1087
+  scanned,13READY,0eligible,0executed,1holding. It predates deployment and has no
+  new evidence envelope. The smoke result was NOT inserted into the database.
+  First new normal session starts10:30BST, normally finishing around10:43.
+  Runtime scheduled capture and next natural fill remain acceptance gates.
+- Rollback, only while auto-trade is idle: atomically restore auto-trade.before.ts
+  to the caller path, verify its saved hash, then remove only the newly installed
+  helper. Do not restore database, .env, accounting code or application build.
+
+Release details: [Trading review](research/TRADING-REVIEW-2026-09-14.md#deployment-inspection).
+Source remains uncommitted. Next: read the ordinary10:30session's heartbeat/log
+after completion; do not trigger a test order or extra scan to create evidence.
+
+## 2026-09-14 - Approved decision logging implemented locally
+
+User approved the preceding research review's logging-only repair/capture step.
+Changed the sacred auto-trade path with focused tests; no trading decisions,
+broker requests, live records, settings, schedules or deployment were changed.
+The earlier research work and frozen protocol remain untouched.
+
+- Existing heartbeats now carry schema-v1 session evidence: selected source
+  fingerprints, account/risk context, existing score timestamps, ordered eligible
+  tickers, bounded candidate detail/reasons, live revalidation, sizing, attempts
+  and outcomes. Pre-execution and pre-submission records use the existing logger.
+- Disabled/missing-user/failed-scan paths now produce explicit records. Fatal
+  exceptions remain fatal after best-effort evidence capture. Logging errors do
+  not change the existing submission or protection policy.
+- Restored entry-field arithmetic is extracted unchanged and regression-tested
+  through actual cron execution with mocks. Entry score columns use the same
+  scores as grading; COMPLETE execution logs also retain decision/fill evidence
+  and TradeLog persistence status. Historical AEM nulls are not reconstructed.
+- Evidence bounds:100 eligible +20 near detail rows, omission counts, all eligible
+  tickers;128KiB evidence cap with explicit failure marker. No full-universe
+  duplication, schema migration, new daemon or additional network fetches.
+- Verified99 focused tests, full TypeScript, scoped ESLint and editor diagnostics.
+  Mocked flow assertions include exact order payloads, all early gates, attempts,
+  risk/earnings rejection, no-trade and non-blocking logging failure. Not a live
+  broker test. Existing CLI still self-executes on import; the test mocks isolate it.
+- Local only, uncommitted and undeployed. Separate approval is required to deploy
+  caller/helper together while cron is idle, then inspect an ordinary scheduled
+  session and eventual fill. This does not repair historical archive gaps or make
+  the prospective holdout complete. Review capture/retention before research use.
+
+Details and release checks:
+[Trading review implementation](research/TRADING-REVIEW-2026-09-14.md#local-implementation)
+and [sacred-file audit](SACRED_FILE_CHANGES.md).
+
+## 2026-09-14 - Trading review, broker reconciliation and market research
+
+Research-only review of the user's three recent exits, declining account value,
+three empty slots and possible selection improvements. Report:
+[Trading review](research/TRADING-REVIEW-2026-09-14.md). No production code,
+database records, settings, orders, stops, scheduled tasks or deployment changed.
+Earlier uncommitted backtest/replay work remains untouched.
+
+- Seven bounded GET-only broker reads reconciled ZYME +GBP2.42, BLFS +GBP2.36
+  and TPVG -GBP2.34 after both cash charge legs: total +GBP2.44, not the broker
+  displayed +GBP2.74. Two GBP deposits total250; no withdrawals. Observation
+  06:55UTC: cash180.51, AEM value34.02, equity214.53; full-quantity stop present.
+  The four previously held positions are approximately -GBP0.17 together before
+  AEM exit costs. This is not a deposit-adjusted benchmark return or proof of edge.
+- Only TPVG and still-open AEM began with3xATR. BLFS/ZYME's new >1R wins are
+  encouraging outcomes but mixed-policy observations, not three new-rule trials.
+- Ten capacity-available sessions on10-11September had zero eligible entries;
+  latest healthGREEN/regimeBULLISH. CVX/COP needed confirmed breakouts. Dated
+  market research shows stronger energy but weaker broad participation, with
+  Fed16September/BoE17September event risk. No direction forecast was adopted.
+- Actual pure grading/sizing/six-gate checks show CVX/COP watch-to-A promotion
+  only under fixed hypothetical conditions; both normal-sized positions together
+  breach the25%Energy cluster cap. Deployed/local hashes match for five owning
+  files. No auto-trade entry point was executed/imported by the review.
+- AEM's historical decision/fill instrumentation is missing; the documented
+  Stage1 process-halt condition needs review and was not silently waived. Scan
+  and CandidateOutcome archive still ends21August; the proposed holdout lacks
+  complete session capture. Recommend approval for logging-only repair first,
+  then separately frozen shadow tests of earnings quality and sector alignment.
+- Verification: readonly/query_only SQL, installed schedule/logs, broker fills,
+  public dated sources, arithmetic/links/editor diagnostics and pure calculator
+  assertions. No new application typecheck or full-suite claim for docs-only work.
+
 ## 2026-09-07 - Stock presentation committed and deployed
 
 User authorised "commit and deploy" for the presentation changes only. PIroot
@@ -171,6 +394,75 @@ Details, changed files and manual release checks: [GBP holding accounting](GBP-H
 PIroot main was already four commits ahead of origin; do not sweep those or the
 earlier research changes into a deployment. Next: authorised engine-first release,
 then check live reconciliation and next-day history retention.
+
+## 2026-09-07 - Chronological GBP portfolio replay and prospective protocol
+
+Implemented the user's next research step using actual saved decisions, current
+production sizing and all six gates, dated GBP FX, costs and shared corrected
+stops. This is a clean-start paper allocation of GBP 222.27, NOT an exact account
+reconstruction. Live trading rules/settings, sacred files, production data/schema,
+orders, broker stops, deployment and scheduled tasks were not changed.
+
+- Only four scans survive; eight A-grade rows all belong to 21 August. The 249
+  AUTO_TRADE heartbeats contain counts, not the full shortlist. Missing sessions
+  are not equivalent to no trades; the replay remains explicitly PARTIAL.
+- Small read-only Pi export plus ten bounded Yahoo requests on Windows supplied
+  the retained slate, raw OHLC and dated inverse GBP/USD through 4 September.
+  All nine price-series overlap checks passed against the prior local snapshot.
+  RACE's missing currency was explicitly resolved to USD from Yahoo metadata;
+  the original archive is preserved. One FX range anomaly is recorded, not hidden.
+- Run: AEM 0.23 and RACE 0.14 entered 24 August; both still open 4 September.
+  Ending cash GBP 141.38; marked equity GBP 218.59; unrealised GBP -3.68;
+  liquidation equity GBP 218.40 / -1.7406%; maximum daily drawdown 2.6418%.
+  This two-trade partial sample does not establish or refute an edge.
+- Source/config protocol frozen 7 September 10:28:00.939 UTC for a proposed
+  8 September to 8 March 2027 window. The actual holdout command reports PENDING,
+  without returns. Complete per-session capture is NOT installed; sacred-file
+  approval is needed before adding it. Global calendars/FX remain a prerequisite.
+- Verification: 82 focused tests; repository typecheck; scoped ESLint; actual
+  capture/replay/holdout commands; independent cash/equity reconciliation.
+- Import pitfall: Prisma startup PRAGMAs are eager. The offline runner uses a
+  disposable local SQLite sandbox and awaits a query before disconnecting.
+  `file::memory:` did not work with this Prisma build on Windows. Input files
+  remain read-only; no normal database or broker is used by the replay.
+
+Details and commands: [Portfolio replay](PORTFOLIO-REPLAY-2026-09-07.md).
+Artifacts are ignored under prisma/cache/portfolio-replay-2026-09-07/.
+Earlier backtest corrections remain uncommitted alongside this work. Next step:
+approve logging-only capture of every future decision session before claiming
+that the prospective experiment is operational or complete.
+
+## 2026-09-07 - Corrected research backtests and reran the historical baseline
+
+User requested corrections following the investment-program review. This remains
+a small-cash experiment; no live trading logic, settings, orders, stops, database
+schema, automation or deployment was changed.
+
+- Corrected entry-day omission, gap-through stop fills, next-open breakout
+  revalidation, target/stop chronology and unobservable close-confirmed exits.
+- Added a separate LIVE default-stop approximation using production protection
+  and ATR functions through a research-only adapter. Includes rolling ATR,
+  protection levels, next-bar activation, rounding/guards and the trigger-based
+  0.5% minimum initial stop distance. Simplified A-N comparisons remain separate.
+- Both backtests now use consistent raw OHLC and explicitly report price-only
+  results. Exit comparisons require the same complete holding windows.
+- One read-only Pi export copied only research tables to an ignored workstation
+  snapshot: 1,366,959 bars through 2026-08-24. No heavy backtest ran on the Pi.
+- Full reruns: 19,190 signals; 18,373 complete exit windows; 14,082 broad and
+  4,357 combination next-open fills. At 50bps assumed round-trip cost, LIVE mean
+  R was +0.078 broad / +0.142 combination. Worst combination trade was -3.65R.
+- These are NOT capital-constrained portfolio returns. Overlap, universe bias,
+  previously inspected holdouts, raw-feed/corporate-action parity, dividends,
+  GBP accounting and exact execution remain limitations. Do not reuse the old
+  +0.156R/+0.172R numbers or the 364-trade calculation as validated evidence.
+- Verification: 51 focused tests, repository typecheck, changed-file ESLint,
+  both full historical runs. Broker/API integration and full suite not run.
+
+Details, commands and changed-file list:
+[Corrected backtest baseline](BACKTEST-CORRECTIONS-2026-09-07.md).
+The resumption document has a correction notice; its safety/capital halts were
+not modified. Next research step is a chronological, capital-constrained replay
+of the real shortlist with GBP cash/cost accounting and a fresh holdout.
 
 ## 2026-08-18 — Trading-results investigation: entry, exits, execution
 

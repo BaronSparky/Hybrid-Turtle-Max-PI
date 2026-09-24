@@ -11,7 +11,10 @@
 import prisma from './prisma';
 import { getCurrentExecutionMode } from './execution-mode';
 import { getKillSwitchSettings } from '../../packages/workflow/src';
-import { OPERATING_MODES, type OperatingMode } from '@/types';
+import { OPERATING_MODES, RISK_PROFILES, type OperatingMode, type RiskProfileType, type Sleeve } from '@/types';
+import { getBatchPrices, normalizeBatchPricesToGBP } from './market-data';
+import { calculatePositionSize } from './position-sizer';
+import { validateRiskGates } from './risk-gates';
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -31,10 +34,23 @@ export interface DryRunResult {
   hardFailures: DryRunCheck[];
   softWarnings: DryRunCheck[];
   summary: string;
+  execution?: ManualExecutionAssessment;
+}
+
+export interface ManualExecutionAssessment {
+  stockId: string;
+  ticker: string;
+  t212Ticker: string;
+  fxToGbp: number;
+  riskProfile: RiskProfileType;
+  decisionPrice: number;
+  decisionAt: Date;
+  riskGates: ReturnType<typeof validateRiskGates>;
 }
 
 export interface DryRunInput {
   userId: string;
+  stockId?: string;
   ticker: string;
   entryPrice: number;
   stopPrice: number;
@@ -67,6 +83,7 @@ export async function runPreExecutionDryRun(input: DryRunInput): Promise<DryRunR
       where: { id: input.userId },
       select: {
         equity: true,
+        riskProfile: true,
         operatingMode: true,
         t212Connected: true,
         t212IsaConnected: true,
@@ -122,6 +139,9 @@ export async function runPreExecutionDryRun(input: DryRunInput): Promise<DryRunR
   // 14. Operating mode check
   checks.push(checkOperatingMode(userData, input.operatingMode));
 
+  const riskAssessment = await checkPortfolioRisk(input, userData);
+  checks.push(riskAssessment.check);
+
   const hardFailures = checks.filter(c => !c.passed && c.severity === 'HARD_BLOCK');
   const softWarnings = checks.filter(c => !c.passed && c.severity === 'SOFT_WARNING');
   const passed = hardFailures.length === 0;
@@ -139,7 +159,86 @@ export async function runPreExecutionDryRun(input: DryRunInput): Promise<DryRunR
     hardFailures,
     softWarnings,
     summary,
+    execution: passed ? riskAssessment.execution : undefined,
   };
+}
+
+async function checkPortfolioRisk(
+  input: DryRunInput,
+  user: UserData | null,
+): Promise<{ check: DryRunCheck; execution?: ManualExecutionAssessment }> {
+  const blocked = (message: string) => ({ check: {
+    id: 'RISK_GATES', label: 'Portfolio Risk', passed: false,
+    severity: 'HARD_BLOCK' as const, message,
+  } });
+  try {
+    if (!user || !Number.isFinite(user.equity) || user.equity <= 0) return blocked('Account equity is unavailable.');
+    const riskProfile = (user.riskProfile ?? 'BALANCED') as RiskProfileType;
+    if (!RISK_PROFILES[riskProfile]) return blocked('Risk profile is unknown.');
+    const [stock, positions] = await Promise.all([
+      prisma.stock.findUnique({ where: input.stockId ? { id: input.stockId } : { ticker: input.ticker } }),
+      prisma.position.findMany({ where: { userId: input.userId, status: 'OPEN' }, include: { stock: true } }),
+    ]);
+    if (!stock?.t212Ticker) return blocked('An authoritative broker instrument mapping is required.');
+    if (positions.some(position => position.stockId === stock.id && (position.accountType ?? 'invest') === input.accountType)) {
+      return blocked('This account already has an open position in the instrument. Reconcile it before another entry.');
+    }
+    const tickers = [...new Set([stock.ticker, ...positions.map(position => position.stock.ticker)])];
+    const prices = await getBatchPrices(tickers, true);
+    if (tickers.some(ticker => !Number.isFinite(prices[ticker]) || prices[ticker] <= 0)) {
+      return blocked('Fresh prices are unavailable for the proposed trade or existing holdings.');
+    }
+    const currencies: Record<string, string | null> = { [stock.ticker]: stock.currency };
+    for (const position of positions) currencies[position.stock.ticker] = position.stock.currency;
+    const gbpPrices = await normalizeBatchPricesToGBP(prices, currencies);
+    if (tickers.some(ticker => !Number.isFinite(gbpPrices[ticker]) || gbpPrices[ticker] <= 0)) {
+      return blocked('GBP valuations are unavailable.');
+    }
+    const fxToGbp = gbpPrices[stock.ticker] / prices[stock.ticker];
+    if (!Number.isFinite(fxToGbp) || fxToGbp <= 0) return blocked('Currency conversion is invalid.');
+    const decisionPrice = prices[stock.ticker];
+    if (input.entryTrigger !== undefined && decisionPrice < input.entryTrigger) {
+      return blocked('The fresh market price is below the supplied breakout trigger.');
+    }
+    if (input.stopPrice >= decisionPrice) return blocked('Stop-loss must be below the fresh market price.');
+    const assessmentPrice = Math.max(input.entryPrice, decisionPrice);
+    const sleeve = (stock.sleeve || 'CORE') as Sleeve;
+    const sizing = calculatePositionSize({
+      equity: user.equity, riskProfile, entryPrice: assessmentPrice, stopPrice: input.stopPrice,
+      sleeve, fxToGbp, allowFractional: true,
+    });
+    const existing = positions.map(position => {
+      const currentPrice = gbpPrices[position.stock.ticker];
+      const conversion = currentPrice / prices[position.stock.ticker];
+      return {
+        id: position.id, ticker: position.stock.ticker, sleeve: (position.stock.sleeve || 'CORE') as Sleeve,
+        sector: position.stock.sector || 'Unknown', cluster: position.stock.cluster || 'General',
+        value: currentPrice * position.shares,
+        riskDollars: Math.max(0, (currentPrice - position.currentStop * conversion) * position.shares),
+        shares: position.shares, entryPrice: position.entryPrice * conversion,
+        currentStop: position.currentStop * conversion, currentPrice,
+      };
+    });
+    const riskGates = validateRiskGates({
+      sleeve, sector: stock.sector || 'Unknown', cluster: stock.cluster || 'General',
+      value: assessmentPrice * fxToGbp * input.quantity,
+      riskDollars: (assessmentPrice - input.stopPrice) * fxToGbp * input.quantity,
+    }, existing, user.equity, riskProfile);
+    const failures = riskGates.filter(gate => !gate.passed).map(gate => gate.message);
+    if (!Number.isFinite(input.quantity) || input.quantity <= 0 || input.quantity > sizing.shares + 1e-8) {
+      failures.push(`Requested quantity exceeds the permitted floor-sized amount (${sizing.shares}).`);
+    }
+    if (failures.length > 0) return blocked(failures.join('; '));
+    return {
+      check: { id: 'RISK_GATES', label: 'Portfolio Risk', passed: true, severity: 'HARD_BLOCK', message: 'All six risk gates and the floor-share sizing limit pass.' },
+      execution: {
+        stockId: stock.id, ticker: stock.ticker, t212Ticker: stock.t212Ticker,
+        fxToGbp, riskProfile, decisionPrice, decisionAt: new Date(), riskGates,
+      },
+    };
+  } catch {
+    return blocked('Portfolio risk could not be verified. No order may be submitted.');
+  }
 }
 
 // ── Individual Checks ────────────────────────────────────────
@@ -242,6 +341,7 @@ async function checkSystemHealth(userId: string): Promise<DryRunCheck> {
 
 interface UserData {
   equity: number;
+  riskProfile?: string;
   operatingMode: string | null;
   t212Connected: boolean;
   t212IsaConnected: boolean;

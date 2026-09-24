@@ -29,6 +29,158 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-09-14 - deployed, uncommitted - Safety batch schema-checked release
+
+- Approval: user authorised safety batch deployment with schema/client checks
+  first. Three runtime files: `src/lib/stop-manager.ts`,
+  `src/lib/pre-execution-dry-run.ts`, `src/app/api/positions/execute/route.ts`.
+  Installed with coherent Next build2f3RmPU9qeT-o8XvVeSen at11:56:39BST.
+- Compatibility:61 generated client model contracts match workstation/Pi; all
+  client columns exist in live SQLite; no unapplied/failed migrations. Production
+  has User.operatingMode, unlike the fresh-migrations test fixture. No schema,
+  migration files, client regeneration or dependency install was needed.
+- Scope:581 runtime/build inputs compared; exactly the approved three differed.
+  Preserve deployed accounting/logging; exclude research WIP. Build on PC only;
+  no trading entry point invoked.126 focused regression tests rerun and passed.
+- Installation: verify manifest/bundle/staged files and idle execution, stop only
+  engine, preserve old build/source, switch matching runtime/build, start normally.
+  Existing pre-start checks applied no schema changes; confirmed by before/after
+  schema SQL and migration-record signatures. No scheduler/service-unit changes.
+- Verified all1135 release files and24 protected hashes, unchanged positions,
+  stops, TradeLog/StopHistory counts, settings and crontab. Engine active; heartbeat
+  HTTP200 and empty execution payloadHTTP400 before submission. PIroot services
+  unchanged during release. No valid order or stop update was sent for testing.
+- Logging release's ordinary10:30UK-mid session also inspected: completed10:43:06,
+  valid schema-v1 evidence, no omissions/errors, zero trades. This is not a
+  post-safety-deployment trade validation. Natural fill/stop observation pending.
+- Rollback/evidence: `/home/nigel/safety-repair-release-20260914-2f3RmPU9qeT-o8XvVeSen/`.
+  Restore old build-before and matching three source-before files together while
+  engine stopped and cron idle. Never restore database, .env or unrelated code.
+- Author: GitHub Copilot, with explicit user approval.
+
+### 2026-09-14 - local, uncommitted - Approved manual execution and atomic stop safety
+
+- Approval: user explicitly approved the first safety-repair batch, beginning
+  with regression tests. Scope: manual pre-submission risk, fill protection,
+  confirmed-fill persistence and atomic stop raises. No deployment authorised.
+- Runtime files: `src/lib/stop-manager.ts` (SACRED),
+  `src/lib/pre-execution-dry-run.ts` and
+  `src/app/api/positions/execute/route.ts` (risk-sensitive execution).
+  Their three existing test files were extended; no new runtime module or schema.
+- Before production edits, five new regression tests failed on the expected
+  defects: oversized request accepted, alias/partial fills left without stops,
+  post-buy self-HTTP save and concurrent stop120 overwritten by110.
+- Stop writer: finite positive input, conditional update requiring OPEN and
+  the exact previously read stop, followed by history in one transaction. A
+  concurrent change throws StopLossError for reload/retry; no blind automatic
+  retry, no formula or broker-stop changes. History failure rolls the raise back.
+- Manual preflight: resolve stock and open holdings server-side, request refreshed
+  prices and normalise to GBP once, apply existing floor-share sizing plus all
+  six risk gates before buying. Existing holdings use market value, not entry
+  cost. Missing/invalid valuation or risk data blocks; HEDGE exclusions remain.
+- Execution requires that assessment and matching resolved broker identity;
+  broker preflight rejects already-held or unreadable holdings. Partial fills
+  trigger remainder cancellation and up to three reconciliation checks. Confirmed
+  acquired quantity receives protection even if cancellation is uncertain, with
+  a critical warning. Terminal fills with missing detail are reconciled too.
+- Confirmed fills are recorded directly through Prisma, not a self-HTTP request
+  or a post-fill permission check. Preserve account and broker ticker; retain
+  decision quote, actual observed fill, broker order ID and cached assessment FX.
+  TradeLog failure remains best-effort, and position-save failure stays critical.
+- Preserved: automatic scan/grading/order path, six risk thresholds, fractional
+  floor algorithm, protection formulas/levels, manual MARKET order type and
+  requested stop price, broker stop quantity sign, existing primary preflight
+  checks, cache invalidation and scheduled infrastructure. New manual reads and
+  bounded reconciliation add work only on manual preflight/entry, not a daemon.
+- Verification:126 relevant tests pass (32 preflight,35 route,59 stops).
+  Five stop tests use real Prisma transactions against a disposable SQLite DB
+  and two independent connections; verify stale writer, close race, rollback,
+  ordinary raise/no-op and invalid inputs. Route tests use real preflight for
+  valid/over-budget cases with broker/network mocked and fake timers.
+- Full suite:2020/2021 pass across136 files. The only failure is the existing
+  fetch-retry exhaustion timeout/obsolete expectation from the review. TypeScript,
+  six-file ESLint and editor diagnostics pass. No real broker or production DB.
+- Fixture caveat: migrations alone lacked User.operatingMode. No migration was
+  changed; temporary test schemas were generated with migrate diff from the
+  current schema and applied only to disposable DBs. They are removed afterward.
+- Remaining limits: existing FX estimates/fallbacks, manual health/trigger policy,
+  market-order slippage and simultaneous entry reservation are not redesigned.
+  Unknown cancellation can still lead to later fills requiring reconciliation.
+  This does not certify every direct DB stop writer or HTTP nightly parity.
+- Manual release gate: approve separately, validate database schema/client
+  compatibility and matching build/source, then inspect ordinary stop changes
+  and any natural manual execution. Never place an order merely to test a release.
+- Author: GitHub Copilot, with explicit user approval.
+
+### 2026-09-14 - deployed, uncommitted - Decision evidence release inspection
+
+- Approval: user authorised deployment and inspection of the logging-only work.
+- Runtime files: `src/cron/auto-trade.ts` and `src/lib/auto-trade-evidence.ts` only,
+  installed09:29:40BST. Prior implementation entry below describes the changes.
+- Preserved: trading decisions, .env/settings, schema, dependencies, scheduler,
+  accounting build/source, holding quantity and protective stop. No orders, manual
+  scans, service restarts, rebuild, migration or Git publication by this release.
+- Verification:99 tests rerun; two-member archive and exact file hashes; Node20
+  syntax; guarded idle installation; installed-helper smoke with network forbidden;
+  18 protected-file hashes and unchanged engine/config process identities.
+- External event: PIroot bridge restarted cleanly09:29:02BST before installation,
+  changingPID121260 to134853. Caught by the service-baseline assertion, verified
+  in systemd journal and recorded separately. The deployment did not restart it.
+- Remaining gate: first real post-deployment session, scheduled10:30BST, and an
+  eventual natural fill. Latest08:33UK heartbeat is pre-release, not new capture.
+- Rollback/evidence: `/home/nigel/decision-logging-release-20260914/`, containing
+  original caller, baseline, bundle, staged sources and installation/verification
+  JSON. Restore caller first while idle, then remove the new helper only.
+- Author: GitHub Copilot, with explicit user approval.
+
+### 2026-09-14 - pending - Approved logging-only decision evidence
+
+- Files: `src/cron/auto-trade.ts`, existing `src/cron/auto-trade.test.ts`, and
+  new `src/lib/auto-trade-evidence.ts` with its colocated tests.
+- Approval: user approved the research review's logging-only repair/capture
+  step, including the sacred auto-trade path. No deployment was authorised.
+- Why: the existing session heartbeat retained counts but not ranked inputs,
+  and several early exits wrote no heartbeat. Historical AEM instrumentation
+  was lost during the August deployment regression documented below; the
+  restored writer needs regression coverage, not invented historical values.
+- Change: add schema-v1 decision evidence to existing heartbeat details, using
+  existing score timestamps and already-read account/position data. Capture
+  ordered eligible tickers, bounded eligible/near-qualified detail, gate and
+  live-price outcomes, cached-cash timestamps, sizing, attempts and results.
+  Existing structured logs retain the pre-execution slate and pre-submission
+  decisions. Source hashes cover twelve selected files once per session.
+- Record disabled, missing-user and failed-scan exits explicitly. Fatal errors
+  retain the original rejection after a best-effort failed-session record.
+  Existing heartbeat fields/statuses are retained on previously recorded paths.
+- Entry logging reuses the exact existing decision/slippage calculations and
+  adds the scores already used by the grader to existing TradeLog columns.
+  Existing COMPLETE execution-log records retain decision fields and whether
+  the TradeLog write succeeded; missing evidence is explicitly reported.
+- Behaviour preserved: session/holiday/health/regime gates; A-grade selection;
+  stable rank ordering; anti-chase; earnings deferral; account routing; floor
+  sizing; all six risk gates; attempt cap; actual buy/stop order payloads;
+  polling/retries; stop protection; transaction and non-blocking log policy.
+  No schema, settings, strategy weights, stop rules, network requests, daemons,
+  extra scanner, retention job or deployment changes. The additional metadata
+  uses the existing user SELECT, not another account lookup.
+- Limits: at most 100 eligible and 20 near-qualified detail rows, with complete
+  eligible ticker order and omission counts. Evidence above 128KiB is replaced
+  by an explicit capture error, leaving legacy summary fields intact. Raw quote
+  timestamps are unavailable and remain null; request/receipt/decision times
+  must not be treated as exchange quote times. Selected source hashes do not
+  certify the entire deployed dependency graph or complete historical capture.
+- Tests: 99 pass across `src/cron/auto-trade.test.ts` (87) and
+  `src/lib/auto-trade-evidence.test.ts` (12). The actual cron flow runs against
+  mocked DB/broker/network boundaries, with real grader/sizer/risk functions.
+  Tests assert exact buy/stop values, ordering/cap, each early gate, no-trade,
+  scan/fatal errors, deferrals, concentration, missing fields and logging failures.
+  Full TypeScript and scoped ESLint pass. No live order test or full-suite claim.
+- Release check: deploy only after separate approval, while the cron is idle;
+  keep helper and caller together. Inspect the next normal scheduled session's
+  schema/session ID/source hashes, omissions, score/quote timing, and outcome.
+  A new observed fill is still needed to validate production instrumentation.
+- Author: GitHub Copilot, with explicit user approval.
+
 ### 2026-09-07 - pending - Approved display-only broker accounting cache
 
 - File: `src/lib/position-sync.ts` (risk-sensitive header). User explicitly

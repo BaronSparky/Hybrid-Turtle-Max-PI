@@ -1,4 +1,19 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PrismaClient, type Prisma } from '@prisma/client';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const stopDatabase = vi.hoisted(() => ({
+  position: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+  stopHistory: { create: vi.fn() },
+  $transaction: vi.fn(),
+}));
+
+vi.mock('./prisma', () => ({ default: stopDatabase }));
+vi.mock('./alert-service', () => ({ sendAlert: vi.fn().mockResolvedValue(undefined) }));
+
 import {
   calculateTrailingATRStop,
   calculateProtectionStop,
@@ -6,6 +21,7 @@ import {
   getProtectionLevel,
   inferLevelFromStop,
   shouldSyncBrokerStop,
+  updateStopLoss,
 } from './stop-manager';
 import * as marketData from './market-data';
 import type { ProtectionLevel } from '@/types';
@@ -19,6 +35,161 @@ function newestFirstFromChronological(
 ) {
   return [...bars].reverse();
 }
+
+describe('atomic stop persistence regressions', () => {
+  it('cannot commit a lower stop after a concurrent higher raise', async () => {
+    const position = { id: 'position', status: 'OPEN', currentStop: 100, entryPrice: 90, initialRisk: 10 };
+    const transitions: number[] = [];
+    const history: Array<Record<string, unknown>> = [];
+    stopDatabase.position.findUnique.mockImplementation(async () => ({ ...position }));
+    stopDatabase.position.update.mockImplementation(({ data }: { data: { currentStop: number } }) => ({ kind: 'position', data }));
+    stopDatabase.stopHistory.create.mockImplementation(({ data }: { data: Record<string, unknown> }) => ({ kind: 'history', data }));
+    stopDatabase.$transaction.mockImplementation(async (work: unknown) => {
+      if (Array.isArray(work)) {
+        for (const operation of work) {
+          if (operation.kind === 'position') {
+            position.currentStop = operation.data.currentStop;
+            transitions.push(position.currentStop);
+          } else history.push(operation.data);
+        }
+        return;
+      }
+      const stagedHistory: Array<Record<string, unknown>> = [];
+      const transaction = {
+        position: {
+          findUnique: async () => ({ ...position }),
+          updateMany: async ({ where, data }: { where: { currentStop: number; status: string }; data: { currentStop: number } }) => {
+            if (where.currentStop !== position.currentStop || where.status !== position.status) return { count: 0 };
+            position.currentStop = data.currentStop;
+            transitions.push(position.currentStop);
+            return { count: 1 };
+          },
+        },
+        stopHistory: { create: async ({ data }: { data: Record<string, unknown> }) => { stagedHistory.push(data); } },
+      };
+      const result = await (work as (client: typeof transaction) => Promise<unknown>)(transaction);
+      history.push(...stagedHistory);
+      return result;
+    });
+
+    await Promise.allSettled([
+      updateStopLoss('position', 120, 'higher raise'),
+      updateStopLoss('position', 110, 'stale lower raise'),
+    ]);
+
+    expect(position.currentStop).toBe(120);
+    expect(transitions).toEqual([120]);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ oldStop: 100, newStop: 120 });
+  });
+});
+
+describe('atomic stops with SQLite transactions', () => {
+  let directory: string;
+  let database: PrismaClient;
+  let otherConnection: PrismaClient;
+
+  beforeAll(async () => {
+    directory = mkdtempSync(join(tmpdir(), 'hybridturtle-stop-safety-'));
+    const url = `file:${join(directory, 'stops.db').replace(/\\/g, '/')}`;
+    const cli = resolve('node_modules/prisma/build/index.js');
+    const environment: NodeJS.ProcessEnv = { ...process.env, DATABASE_URL: url, NODE_ENV: 'test' };
+    const schemaSql = execFileSync(process.execPath, [cli, 'migrate', 'diff', '--from-empty', '--to-schema-datamodel', resolve('prisma/schema.prisma'), '--script'], {
+      env: environment, encoding: 'utf8', stdio: 'pipe',
+    });
+    execFileSync(process.execPath, [cli, 'db', 'execute', '--url', url, '--stdin'], {
+      env: environment, input: schemaSql, stdio: 'pipe',
+    });
+    database = new PrismaClient({ datasources: { db: { url } } });
+    otherConnection = new PrismaClient({ datasources: { db: { url } } });
+    await database.user.create({ data: { id: 'test-user', email: 'stop-safety@example.invalid', password: 'test-only' } });
+    await database.stock.create({ data: { id: 'test-stock', ticker: 'TEST_ONLY', name: 'Test', sleeve: 'CORE' } });
+    await database.position.create({ data: {
+      id: 'test-position', userId: 'test-user', stockId: 'test-stock', entryPrice: 90,
+      entryDate: new Date(), shares: 1, stopLoss: 100, currentStop: 100, initialRisk: 10,
+    } });
+  }, 30_000);
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    await database.stopHistory.deleteMany();
+    await database.position.update({ where: { id: 'test-position' }, data: {
+      currentStop: 100, stopLoss: 100, status: 'OPEN', protectionLevel: 'INITIAL',
+    } });
+    stopDatabase.position.findUnique.mockImplementation((args: Prisma.PositionFindUniqueArgs) => database.position.findUnique(args));
+    stopDatabase.$transaction.mockImplementation((work: (client: Prisma.TransactionClient) => Promise<void>) => database.$transaction(work));
+  });
+
+  afterAll(async () => {
+    await database?.$disconnect();
+    await otherConnection?.$disconnect();
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  });
+
+  it('rejects a stale competing writer across independent database connections', async () => {
+    const snapshot = await database.position.findUniqueOrThrow({ where: { id: 'test-position' } });
+    stopDatabase.position.findUnique.mockResolvedValue(snapshot);
+    let completeFirst: () => void = () => {};
+    const firstCommitted = new Promise<void>(resolveCommit => { completeFirst = resolveCommit; });
+    stopDatabase.$transaction
+      .mockImplementationOnce(async (work: (client: Prisma.TransactionClient) => Promise<void>) => {
+        try { return await database.$transaction(work); } finally { completeFirst(); }
+      })
+      .mockImplementationOnce(async (work: (client: Prisma.TransactionClient) => Promise<void>) => {
+        await firstCommitted;
+        return otherConnection.$transaction(work);
+      });
+
+    const results = await Promise.allSettled([
+      updateStopLoss('test-position', 120, 'higher committed'),
+      updateStopLoss('test-position', 110, 'stale second writer'),
+    ]);
+
+    expect(results.map(result => result.status)).toEqual(['fulfilled', 'rejected']);
+    expect(await database.position.findUnique({ where: { id: 'test-position' } })).toMatchObject({ currentStop: 120, stopLoss: 120 });
+    expect(await database.stopHistory.findMany()).toEqual([expect.objectContaining({ oldStop: 100, newStop: 120 })]);
+  });
+
+  it('does not raise a position that closed after its initial read', async () => {
+    stopDatabase.$transaction.mockImplementationOnce(async (work: (client: Prisma.TransactionClient) => Promise<void>) => {
+      await otherConnection.position.update({ where: { id: 'test-position' }, data: { status: 'CLOSED' } });
+      return database.$transaction(work);
+    });
+
+    await expect(updateStopLoss('test-position', 120, 'racing close')).rejects.toThrow('Position changed');
+
+    expect(await database.position.findUnique({ where: { id: 'test-position' } })).toMatchObject({ status: 'CLOSED', currentStop: 100 });
+    expect(await database.stopHistory.count()).toBe(0);
+  });
+
+  it('rolls the stop back when its history write fails', async () => {
+    await database.$executeRawUnsafe("CREATE TRIGGER reject_test_history BEFORE INSERT ON StopHistory BEGIN SELECT RAISE(ABORT, 'test history failure'); END");
+    try {
+      await expect(updateStopLoss('test-position', 120, 'history must commit')).rejects.toThrow();
+      expect(await database.position.findUnique({ where: { id: 'test-position' } })).toMatchObject({ currentStop: 100, stopLoss: 100 });
+      expect(await database.stopHistory.count()).toBe(0);
+    } finally {
+      await database.$executeRawUnsafe('DROP TRIGGER reject_test_history');
+    }
+  });
+
+  it('preserves a normal raise, explicit protection level, and identical-stop no-op', async () => {
+    await updateStopLoss('test-position', 110, 'normal raise', 'LOCK_1R_TRAIL');
+    await updateStopLoss('test-position', 110, 'no-op');
+
+    expect(await database.position.findUnique({ where: { id: 'test-position' } })).toMatchObject({ currentStop: 110, protectionLevel: 'LOCK_1R_TRAIL' });
+    expect(await database.stopHistory.count()).toBe(1);
+    expect(stopDatabase.$transaction).toHaveBeenCalledOnce();
+  });
+
+  it('rejects invalid prices and decreases without a transaction', async () => {
+    for (const price of [Number.NaN, Infinity, 0, -1, 90]) {
+      await expect(updateStopLoss('test-position', price, 'invalid')).rejects.toThrow();
+    }
+    expect(stopDatabase.$transaction).not.toHaveBeenCalled();
+    expect(await database.stopHistory.count()).toBe(0);
+  });
+});
 
 describe('stop-manager formulas', () => {
   it('maps R-multiple thresholds to expected protection levels', () => {

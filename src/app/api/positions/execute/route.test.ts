@@ -19,6 +19,7 @@ const { prismaMock, mockClient, mockEnsureDefaultUser, mockAssertSubmissionAllow
     getOrder: vi.fn(),
     placeStopOrder: vi.fn(),
     getPositions: vi.fn(),
+    cancelOrder: vi.fn(),
   };
 
   class MockSafetyControlError extends Error {
@@ -35,7 +36,9 @@ const { prismaMock, mockClient, mockEnsureDefaultUser, mockAssertSubmissionAllow
       user: { findUnique: vi.fn() },
       heartbeat: { findFirst: vi.fn() },
       healthCheck: { findFirst: vi.fn() },
-      position: { findMany: vi.fn() },
+      position: { findMany: vi.fn(), create: vi.fn() },
+      tradeLog: { create: vi.fn() },
+      $transaction: vi.fn(),
     },
     mockClient,
     mockEnsureDefaultUser: vi.fn().mockResolvedValue('default-user'),
@@ -56,6 +59,7 @@ vi.mock('@/lib/default-user', () => ({
 vi.mock('../../../../../packages/workflow/src', () => ({
   assertSubmissionAllowed: mockAssertSubmissionAllowed,
   SafetyControlError: MockSafetyControlError,
+  getKillSwitchSettings: vi.fn(async () => ({ disableAllSubmissions: false })),
 }));
 
 // Mock the Trading212Client constructor to return our mock client
@@ -88,15 +92,26 @@ vi.mock('@/lib/pre-execution-dry-run', () => ({
     hardFailures: [],
     softWarnings: [],
     summary: 'All checks passed',
+    execution: {
+      stockId: 'stock-abc-123', ticker: 'AAPL', t212Ticker: 'AAPL_US_EQ', fxToGbp: 0.75,
+      riskProfile: 'BALANCED', decisionPrice: 185, decisionAt: new Date(), riskGates: [],
+    },
   }),
 }));
 
 // Mock market data to avoid DB calls
 vi.mock('@/lib/market-data', () => ({
   getMarketRegime: vi.fn().mockResolvedValue('BULLISH'),
+  getBatchPrices: vi.fn(async (tickers: string[]) => Object.fromEntries(tickers.map(ticker => [ticker, 185]))),
+  normalizeBatchPricesToGBP: vi.fn(async (prices: Record<string, number>) =>
+    Object.fromEntries(Object.entries(prices).map(([ticker, price]) => [ticker, price * 0.75]))),
 }));
 
+vi.mock('@/lib/scan-cache', () => ({ clearScanCache: vi.fn() }));
+vi.mock('@/lib/modules-cache', () => ({ clearModulesCache: vi.fn() }));
+
 import { POST } from './route';
+import { runPreExecutionDryRun } from '@/lib/pre-execution-dry-run';
 
 // ── Test Fixtures ────────────────────────────────────────────
 
@@ -178,6 +193,7 @@ function makeStopOrder(overrides: Partial<Record<string, unknown>> = {}) {
 
 function setupUserMock() {
   prismaMock.user.findUnique.mockResolvedValue({
+    equity: 10000, riskProfile: 'BALANCED', operatingMode: 'NORMAL',
     t212ApiKey: 'test-key',
     t212ApiSecret: 'test-secret',
     t212Environment: 'demo',
@@ -194,6 +210,7 @@ function setupStockMock(t212Ticker = 'AAPL_US_EQ', isaEligible: boolean | null =
     t212Ticker,
     isaEligible,
     ticker: 'AAPL',
+    currency: 'USD', sleeve: 'CORE', sector: 'Technology', cluster: 'Technology',
   });
 }
 
@@ -202,7 +219,9 @@ function setupStockMock(t212Ticker = 'AAPL_US_EQ', isaEligible: boolean | null =
  * MUST be called to drain the stream fully before checking mock calls.
  */
 async function parseSSEResponse(response: Response): Promise<Array<{ event: string; data: Record<string, unknown> }>> {
-  const text = await response.text();
+  const reading = response.text();
+  if (vi.isFakeTimers()) await vi.runAllTimersAsync();
+  const text = await reading;
   const events: Array<{ event: string; data: Record<string, unknown> }> = [];
   const lines = text.split('\n');
   let currentEvent = '';
@@ -237,8 +256,15 @@ describe('POST /api/positions/execute', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-14T13:45:00Z'));
     prismaMock.executionLog.create.mockResolvedValue({ id: 1 });
+    prismaMock.position.findMany.mockResolvedValue([]);
+    prismaMock.heartbeat.findFirst.mockResolvedValue({ timestamp: new Date(), details: '{}' });
+    prismaMock.healthCheck.findFirst.mockResolvedValue({ overall: 'GREEN', runDate: new Date() });
     mockAssertSubmissionAllowed.mockResolvedValue(undefined);
+    mockClient.getPositions.mockResolvedValue([]);
+    mockClient.cancelOrder.mockResolvedValue(undefined);
     setupUserMock();
     setupStockMock();
 
@@ -249,6 +275,7 @@ describe('POST /api/positions/execute', () => {
   afterEach(() => {
     // Always restore fetch to prevent leaking mock between tests
     globalThis.fetch = originalFetch;
+    vi.useRealTimers();
   });
 
   // Helper: mock fetch for Phase D (DB position creation)
@@ -256,6 +283,10 @@ describe('POST /api/positions/execute', () => {
     globalThis.fetch = vi.fn().mockResolvedValue(
       new Response(JSON.stringify(responseBody), { status })
     );
+    if (status >= 400) prismaMock.position.create.mockRejectedValue(new Error(String(responseBody.error)));
+    else prismaMock.position.create.mockResolvedValue(responseBody);
+    prismaMock.tradeLog.create.mockResolvedValue({ id: 'entry-log' });
+    prismaMock.$transaction.mockImplementation(async (work: (transaction: typeof prismaMock) => Promise<unknown>) => work(prismaMock));
   }
 
   // ── Validation ──
@@ -345,19 +376,18 @@ describe('POST /api/positions/execute', () => {
 
     it('uses DB authoritative T212 ticker even when request ticker differs', async () => {
       prismaMock.stock.findUnique.mockResolvedValue({
-        id: 'stock-abc-123', t212Ticker: 'DIFFERENT_TICKER', isaEligible: null, ticker: 'AAPL',
+        id: 'stock-abc-123', t212Ticker: 'AAPL_US_EQ', isaEligible: null, ticker: 'AAPL',
       });
 
       setupFullExecution();
       mockFetchForPositionCreation();
 
-      const req = makeRequest();
+      const req = makeRequest({ t212Ticker: 'REQUEST_ALIAS' });
       const response = await POST(req);
       const events = await parseSSEResponse(response);
 
-      // Route should use the DB ticker (DIFFERENT_TICKER), not the request ticker
       expect(mockClient.placeMarketOrder).toHaveBeenCalledWith(
-        expect.objectContaining({ ticker: 'DIFFERENT_TICKER' })
+        expect.objectContaining({ ticker: 'AAPL_US_EQ' })
       );
     }, 30_000);
 
@@ -426,6 +456,155 @@ describe('POST /api/positions/execute', () => {
 
   // ── Phase B: Polling ──
 
+  describe('manual safety repair regressions', () => {
+    async function runWithTimers(overrides: Record<string, unknown> = {}) {
+      const response = await POST(makeRequest(overrides));
+      return parseSSEResponse(response);
+    }
+
+    it('rejects an over-budget request through the actual preflight before any buy', async () => {
+      const actual = await vi.importActual<typeof import('@/lib/pre-execution-dry-run')>('@/lib/pre-execution-dry-run');
+      vi.mocked(runPreExecutionDryRun).mockImplementationOnce(actual.runPreExecutionDryRun);
+
+      const events = await runWithTimers({ quantity: 1000 });
+
+      expect(events).toContainEqual(expect.objectContaining({ event: 'error', data: expect.objectContaining({ phase: 'DRY_RUN_FAIL' }) }));
+      expect(mockClient.placeMarketOrder).not.toHaveBeenCalled();
+      expect(mockClient.placeStopOrder).not.toHaveBeenCalled();
+    });
+
+    it('runs the actual risk assessment and records a permitted fill without self-HTTP', async () => {
+      const actual = await vi.importActual<typeof import('@/lib/pre-execution-dry-run')>('@/lib/pre-execution-dry-run');
+      vi.mocked(runPreExecutionDryRun).mockImplementationOnce(actual.runPreExecutionDryRun);
+      setupFullExecution();
+      mockFetchForPositionCreation();
+
+      const events = await runWithTimers();
+
+      expect(events.some(event => event.event === 'complete')).toBe(true);
+      expect(mockClient.placeMarketOrder).toHaveBeenCalledExactlyOnceWith({ ticker: 'AAPL_US_EQ', quantity: 10 });
+      expect(prismaMock.tradeLog.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+        positionSizeGbp: 1387.5, decisionPrice: 185, t212OrderId: '12345',
+      }) }));
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+
+    it('does not buy when broker holdings are unavailable or already present', async () => {
+      mockClient.getPositions.mockRejectedValueOnce(new Error('Broker unavailable'));
+      let events = await runWithTimers();
+      expect(events).toContainEqual(expect.objectContaining({ event: 'error', data: expect.objectContaining({ phase: 'BROKER_PREFLIGHT_FAILED' }) }));
+      mockClient.getPositions.mockResolvedValueOnce([{ quantity: 2, instrument: { ticker: 'AAPL_US_EQ' } }]);
+      events = await runWithTimers();
+      expect(events).toContainEqual(expect.objectContaining({ event: 'error', data: expect.objectContaining({ phase: 'BROKER_POSITION_EXISTS' }) }));
+      expect(mockClient.placeMarketOrder).not.toHaveBeenCalled();
+    });
+
+    it('protects a fill found under the authoritative broker ticker after a 404', async () => {
+      const { Trading212Error } = await import('@/lib/trading212');
+      setupFullExecution();
+      mockFetchForPositionCreation();
+      mockClient.getOrder.mockRejectedValue(new Trading212Error('Not found', 404));
+      mockClient.getPositions.mockResolvedValueOnce([]).mockResolvedValue([{
+        quantity: 10, averagePricePaid: 185.5, instrument: { ticker: 'AAPL_US_EQ' },
+      }]);
+
+      await runWithTimers({ t212Ticker: 'AAPL' });
+
+      expect(mockClient.placeStopOrder).toHaveBeenCalledWith(expect.objectContaining({
+        ticker: 'AAPL_US_EQ', quantity: -10,
+      }));
+    });
+
+    it('cancels the remaining buy and protects a confirmed partial fill', async () => {
+      setupFullExecution();
+      mockFetchForPositionCreation();
+      mockClient.getOrder.mockResolvedValue(makePendingOrder({ filledQuantity: 4, filledValue: 740, status: 'PARTIALLY_FILLED' }));
+      mockClient.cancelOrder.mockResolvedValue(undefined);
+      mockClient.getPositions.mockResolvedValueOnce([]).mockResolvedValue([{
+        quantity: 4, averagePricePaid: 185, instrument: { ticker: 'AAPL_US_EQ' },
+      }]);
+
+      await runWithTimers();
+
+      expect(mockClient.cancelOrder).toHaveBeenCalledWith(12345);
+      expect(mockClient.placeStopOrder).toHaveBeenCalledWith(expect.objectContaining({ quantity: -4 }));
+    });
+
+    it('protects the larger quantity when cancellation races a full fill', async () => {
+      setupFullExecution();
+      mockFetchForPositionCreation();
+      mockClient.getOrder.mockResolvedValueOnce(makePendingOrder({ filledQuantity: 4, filledValue: 740, status: 'PARTIALLY_FILLED' }));
+      mockClient.getPositions.mockResolvedValueOnce([]).mockResolvedValue([{
+        quantity: 10, averagePricePaid: 185, instrument: { ticker: 'AAPL_US_EQ' },
+      }]);
+
+      const events = await runWithTimers();
+
+      expect(mockClient.placeMarketOrder).toHaveBeenCalledOnce();
+      expect(mockClient.cancelOrder).toHaveBeenCalledWith(12345);
+      expect(mockClient.placeStopOrder).toHaveBeenCalledWith(expect.objectContaining({ quantity: -10 }));
+      expect(events.find(event => event.event === 'complete')?.data.reconciliationRequired).toBe(false);
+    });
+
+    it.each([true, false])('keeps partial exposure protected when cancellation is not confirmed (rejected=%s)', async rejected => {
+      setupFullExecution();
+      mockFetchForPositionCreation();
+      mockClient.getOrder.mockResolvedValue(makePendingOrder({ filledQuantity: 4, filledValue: 740, status: 'PARTIALLY_FILLED' }));
+      mockClient.getPositions.mockResolvedValueOnce([]).mockResolvedValue([{
+        quantity: 4, averagePricePaid: 185, instrument: { ticker: 'AAPL_US_EQ' },
+      }]);
+      if (rejected) mockClient.cancelOrder.mockRejectedValueOnce(new Error('Cancellation rejected'));
+
+      const events = await runWithTimers();
+
+      expect(mockClient.placeStopOrder).toHaveBeenCalledWith(expect.objectContaining({ quantity: -4 }));
+      expect(events.find(event => event.event === 'complete')?.data.reconciliationRequired).toBe(true);
+      expect(events).toContainEqual(expect.objectContaining({ event: 'phase', data: expect.objectContaining({ critical: true }) }));
+      expect(prismaMock.position.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ shares: 4 }) }));
+    });
+
+    it('does not hide an unconfirmed outstanding buy when no fill is visible', async () => {
+      setupFullExecution();
+      mockClient.getOrder.mockResolvedValue(makePendingOrder({ filledQuantity: 0, filledValue: 0, status: 'NEW' }));
+      mockClient.cancelOrder.mockRejectedValueOnce(new Error('Cancellation rejected'));
+
+      const events = await runWithTimers();
+
+      expect(mockClient.cancelOrder).toHaveBeenCalledWith(12345);
+      expect(mockClient.placeStopOrder).not.toHaveBeenCalled();
+      expect(events).toContainEqual(expect.objectContaining({ event: 'error', data: expect.objectContaining({ phase: 'BUY_TIMEOUT', critical: true }) }));
+    });
+
+    it('reconciles a terminal order with missing fill details before skipping protection', async () => {
+      setupFullExecution();
+      mockFetchForPositionCreation();
+      mockClient.getOrder.mockResolvedValue(makePendingOrder({ filledQuantity: 0, filledValue: 0, status: 'FILLED' }));
+      mockClient.getPositions.mockResolvedValueOnce([]).mockResolvedValue([{
+        quantity: 10, averagePricePaid: 185, instrument: { ticker: 'AAPL_US_EQ' },
+      }]);
+
+      await runWithTimers();
+
+      expect(mockClient.placeStopOrder).toHaveBeenCalledWith(expect.objectContaining({ quantity: -10 }));
+    });
+
+    it('records a confirmed fill directly instead of calling an authenticated HTTP endpoint', async () => {
+      setupFullExecution();
+      mockFetchForPositionCreation({ error: 'Unauthorised' }, 401);
+      prismaMock.position.create.mockResolvedValue({ id: 'saved-fill' });
+      prismaMock.tradeLog.create.mockResolvedValue({ id: 'entry-log' });
+      prismaMock.$transaction.mockImplementation(async (work: (transaction: typeof prismaMock) => Promise<unknown>) => work(prismaMock));
+
+      const events = await runWithTimers();
+
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+      expect(prismaMock.position.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+        stockId: 'stock-abc-123', shares: 10, entryPrice: 185, t212Ticker: 'AAPL_US_EQ',
+      }) }));
+      expect(events.some(event => event.event === 'complete')).toBe(true);
+    });
+  });
+
   describe('Phase B: Fill Polling', () => {
     it('detects fill on first poll when filledQuantity meets threshold', async () => {
       setupFullExecution();
@@ -444,7 +623,7 @@ describe('POST /api/positions/execute', () => {
       const { Trading212Error } = await import('@/lib/trading212');
       mockClient.placeMarketOrder.mockResolvedValue(makePendingOrder({ filledQuantity: 0 }));
       mockClient.getOrder.mockRejectedValue(new Trading212Error('Not found', 404));
-      mockClient.getPositions.mockResolvedValue([{
+      mockClient.getPositions.mockResolvedValueOnce([]).mockResolvedValue([{
         averagePricePaid: 185.50,
         quantity: 10,
         instrument: { ticker: 'AAPL_US_EQ', name: 'Apple', isin: 'US0378331005', currencyCode: 'USD' },
@@ -519,7 +698,7 @@ describe('POST /api/positions/execute', () => {
   // ── Phase D: DB Position ──
 
   describe('Phase D: DB Position Creation', () => {
-    it('calls fetch for internal position creation', async () => {
+    it('records the confirmed position in a transaction without self-HTTP', async () => {
       setupFullExecution();
       mockFetchForPositionCreation({ id: 'pos-abc' });
 
@@ -528,18 +707,11 @@ describe('POST /api/positions/execute', () => {
       // Must drain stream to complete Phase D
       await parseSSEResponse(response);
 
-      // Verify the internal fetch was called
-      expect(globalThis.fetch).toHaveBeenCalled();
-
-      // Check the call args
-      const fetchCalls = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls;
-      expect(fetchCalls.length).toBeGreaterThan(0);
-      const [url, options] = fetchCalls[0];
-      expect(url.toString()).toContain('/api/positions');
-      expect(options.method).toBe('POST');
-      const body = JSON.parse(options.body);
-      expect(body.stopLoss).toBe(175);
-      expect(body.shares).toBe(10);
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+      expect(prismaMock.$transaction).toHaveBeenCalledOnce();
+      expect(prismaMock.position.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+        stopLoss: 175, shares: 10, t212Ticker: 'AAPL_US_EQ', accountType: 'invest',
+      }) }));
     }, 30_000);
 
     it('sends critical error if DB position creation fails', async () => {

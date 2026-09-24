@@ -5,6 +5,15 @@
 normal losing streak cannot be mistaken for a broken system, and a lucky run
 cannot be mistaken for a working one.
 
+**Research correction - 2026-09-07:** The backtest behind the numerical
+expectancy, dispersion, trade-count and confidence-band examples below omitted
+entry-day risk, gap-through fills, and parts of the live stop policy, and mixed
+adjusted closes with raw OHLC. Those numerical examples are historical and
+superseded by the [corrected research baseline](BACKTEST-CORRECTIONS-2026-09-07.md).
+Do not use them to justify scaling up or dismiss a drawdown. The existing
+operational safety checks and pre-committed capital halt are unchanged; no new
+profitability calibration or risk budget has been established.
+
 This document exists because that mistake has already been made twice in this
 project's analysis — see "Why this document exists" below.
 

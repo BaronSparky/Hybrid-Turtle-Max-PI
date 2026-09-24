@@ -1,5 +1,86 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ScanCandidate } from '@/types';
+
+const harness = vi.hoisted(() => {
+  const transaction = { position: { create: vi.fn() }, tradeLog: { create: vi.fn() } };
+  return {
+    transaction,
+    prisma: {
+      user: { findUnique: vi.fn() },
+      stock: { findFirst: vi.fn(), findUnique: vi.fn() },
+      position: { findMany: vi.fn(), count: vi.fn() },
+      healthCheck: { findFirst: vi.fn() },
+      heartbeat: { create: vi.fn().mockResolvedValue({}) },
+      executionLog: { create: vi.fn() },
+      $transaction: vi.fn(),
+      $disconnect: vi.fn().mockResolvedValue(undefined),
+    },
+    autoEnabled: vi.fn().mockResolvedValue(false),
+    submissionAllowed: vi.fn(),
+    scan: vi.fn(),
+    scores: vi.fn(),
+    prices: vi.fn(),
+    fx: vi.fn(),
+    regime: vi.fn(),
+    holdings: vi.fn(),
+    instruments: vi.fn(),
+    news: vi.fn(),
+    day: vi.fn(),
+    holiday: vi.fn(),
+    earlyClose: vi.fn(),
+    telegram: vi.fn(),
+    logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    broker: {
+      getPositions: vi.fn(), placeLimitOrder: vi.fn(), getOrder: vi.fn(),
+      placeStopOrder: vi.fn(), cancelOrder: vi.fn(), getInstruments: vi.fn(),
+    },
+  };
+});
+
+vi.mock('dotenv/config', () => ({}));
+vi.mock('@/lib/prisma', () => ({ default: harness.prisma }));
+vi.mock('@/lib/scan-engine', () => ({ runFullScan: harness.scan }));
+vi.mock('@/lib/score-lookup', () => ({ getLatestScoresByTicker: harness.scores }));
+vi.mock('@/lib/position-sync', () => ({ fetchT212LivePrices: harness.holdings }));
+vi.mock('@/lib/market-data', () => ({
+  getBatchPrices: harness.prices, getFXRate: harness.fx, getMarketRegime: harness.regime,
+  normalizeBatchPricesToGBP: vi.fn(async (prices: Record<string, number>) => prices),
+}));
+vi.mock('../../packages/workflow/src', () => ({
+  isAutoTradingEnabled: harness.autoEnabled,
+  assertSubmissionAllowed: harness.submissionAllowed,
+  SafetyControlError: class extends Error {},
+}));
+vi.mock('@/lib/telegram', () => ({
+  sendTelegramMessage: harness.telegram, sendThrottledTelegramAlert: harness.telegram,
+}));
+vi.mock('@/lib/alert-service', () => ({ sendAlert: vi.fn() }));
+vi.mock('@/lib/crypto', () => ({ decryptField: (value: string) => value }));
+vi.mock('@/lib/uk-time', () => ({ getUKDayOfWeek: harness.day, getUKTimeString: () => '14/09/2026, 14:45:00' }));
+vi.mock('@/lib/market-holidays', () => ({
+  isTodayMarketHoliday: harness.holiday, isEarlyCloseDay: harness.earlyClose,
+}));
+vi.mock('@/lib/cron-logger', () => ({ createCronLogger: () => harness.logger }));
+vi.mock('@/lib/analyst/news-fetcher', () => ({ fetchBatchNewsContext: harness.news }));
+vi.mock('@/lib/t212-instruments-cache', () => ({
+  loadT212InstrumentsCache: harness.instruments, writeT212InstrumentsCache: vi.fn(), indexInstruments: vi.fn(),
+}));
+vi.mock('@/lib/trading212', () => ({
+  Trading212Client: class {
+    getPositions = harness.broker.getPositions;
+    placeLimitOrder = harness.broker.placeLimitOrder;
+    getOrder = harness.broker.getOrder;
+    placeStopOrder = harness.broker.placeStopOrder;
+    cancelOrder = harness.broker.cancelOrder;
+    getInstruments = harness.broker.getInstruments;
+  },
+  Trading212Error: class extends Error {
+    constructor(public statusCode: number, message: string) { super(message); }
+  },
+}));
+
 import {
+  runAutoTrade,
   revalidateLivePrice,
   evaluateHealthGate,
   HEALTH_STALE_HOURS,
@@ -575,5 +656,287 @@ describe('auto-trade: health gate fail-closed', () => {
     const gate = evaluateHealthGate({ overall: 'RED', runDate: hoursAgo(HEALTH_STALE_HOURS + 5) }, now);
     expect(gate.block).toBe(true);
     expect(gate.reason).toMatch(/stale/i);
+  });
+});
+
+describe('auto-trade: recorded session flow', () => {
+  const score = { ncs: 80, bqs: 75, fws: 10, scoredAt: new Date('2026-09-11T20:40:00Z') };
+
+  function candidate(ticker = 'ALPHA', overrides: Partial<ScanCandidate> = {}): ScanCandidate {
+    return {
+      id: ticker, ticker, name: ticker, sleeve: 'CORE', sector: ticker, cluster: ticker,
+      price: 100.4, entryTrigger: 100, stopPrice: 94, distancePercent: -0.4,
+      status: 'READY', rankScore: 80, passesAllFilters: true, passesRiskGates: true,
+      passesAntiChase: true, shares: 0.5,
+      technicals: {
+        currentPrice: 100.4, ma200: 80, adx: 30, plusDI: 25, minusDI: 15, atr: 2,
+        atr20DayAgo: 2, atrSpiking: false, medianAtr14: 2, atrPercent: 2,
+        twentyDayHigh: 99.8, efficiency: 50, relativeStrength: 10, volumeRatio: 1.2, failedBreakoutAt: null,
+      },
+      filterResults: {
+        priceAboveMa200: true, adxAbove20: true, plusDIAboveMinusDI: true,
+        atrPercentBelow8: true, efficiencyAbove30: true, dataQuality: true,
+      },
+      ...overrides,
+    };
+  }
+
+  function setCandidates(candidates: ScanCandidate[]) {
+    harness.scan.mockResolvedValue({ regime: 'BULLISH', totalScanned: candidates.length, readyCount: candidates.length, candidates });
+    harness.scores.mockResolvedValue(new Map(candidates.map(row => [row.ticker, score])));
+    harness.instruments.mockReturnValue({
+      byT212Ticker: new Map(candidates.map(row => [`${row.ticker}_US_EQ`, { currencyCode: 'USD' }])),
+    });
+  }
+
+  function latestHeartbeat() {
+    return JSON.parse(harness.prisma.heartbeat.create.mock.lastCall?.[0].data.details ?? '{}');
+  }
+
+  async function runSession(session: Parameters<typeof runAutoTrade>[0] = 'us') {
+    const running = runAutoTrade(session);
+    await vi.runAllTimersAsync();
+    await running;
+  }
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-14T13:45:00Z'));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network request in session test'); }));
+    harness.autoEnabled.mockResolvedValue(true);
+    harness.submissionAllowed.mockResolvedValue(undefined);
+    harness.day.mockReturnValue(1);
+    harness.holiday.mockReturnValue({ isHoliday: false });
+    harness.earlyClose.mockReturnValue(null);
+    harness.telegram.mockResolvedValue(true);
+    harness.news.mockResolvedValue([]);
+    harness.fx.mockResolvedValue(1);
+    harness.regime.mockResolvedValue('BULLISH');
+    harness.prices.mockImplementation(async (tickers: string[]) => Object.fromEntries(tickers.map(ticker => [ticker, 100.5])));
+    harness.holdings.mockResolvedValue({});
+    const account: Record<string, unknown> = {
+      riskProfile: 'SMALL_ACCOUNT', operatingMode: 'NORMAL', equity: 250,
+      t212Connected: true, t212IsaConnected: false, t212Cash: 200,
+      t212LastSync: new Date('2026-09-14T12:00:00Z'), t212IsaCash: null, t212IsaLastSync: null,
+      modelLayerEnabled: false, applyKellyMultiplier: false, rlShadowMode: true,
+      t212ApiKey: 'test-only-key', t212ApiSecret: 'test-only-secret', t212Environment: 'demo',
+    };
+    harness.prisma.user.findUnique.mockImplementation(async ({ select }: { select: Record<string, boolean> }) =>
+      Object.fromEntries(Object.keys(select).map(key => [key, account[key]])));
+    const stock = async ({ where }: { where: { ticker?: string; id?: string } }) => {
+      const ticker = where.ticker ?? where.id ?? 'ALPHA';
+      return { id: ticker, ticker, t212Ticker: `${ticker}_US_EQ`, currency: 'USD', sleeve: 'CORE', sector: ticker, cluster: ticker, isaEligible: false };
+    };
+    harness.prisma.stock.findFirst.mockImplementation(stock);
+    harness.prisma.stock.findUnique.mockImplementation(stock);
+    harness.prisma.position.findMany.mockResolvedValue([]);
+    harness.prisma.position.count.mockResolvedValue(0);
+    harness.prisma.healthCheck.findFirst.mockResolvedValue({ overall: 'GREEN', runDate: new Date() });
+    harness.prisma.heartbeat.create.mockResolvedValue({});
+    harness.prisma.executionLog.create.mockResolvedValue({});
+    harness.prisma.$disconnect.mockResolvedValue(undefined);
+    harness.prisma.$transaction.mockImplementation(async (work: (transaction: typeof harness.transaction) => Promise<unknown>) => work(harness.transaction));
+    harness.transaction.position.create.mockResolvedValue({ id: 'position-created' });
+    harness.transaction.tradeLog.create.mockResolvedValue({});
+    harness.broker.getPositions.mockResolvedValue([]);
+    harness.broker.placeLimitOrder.mockResolvedValue({ id: 101 });
+    harness.broker.getOrder.mockResolvedValue({ filledQuantity: 0.5, filledValue: 50.375 });
+    harness.broker.placeStopOrder.mockResolvedValue({ id: 102 });
+    setCandidates([candidate()]);
+  });
+
+  afterEach(() => {
+    expect(fetch).not.toHaveBeenCalled();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('records a disabled session without scanning or submitting', async () => {
+    harness.autoEnabled.mockResolvedValue(false);
+    await runSession();
+
+    expect(latestHeartbeat()).toMatchObject({ reason: 'auto-trading-disabled', decisionEvidence: { slate: null } });
+    expect(harness.scan).not.toHaveBeenCalled();
+    expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { reason: 'weekend', configure: () => harness.day.mockReturnValue(0) },
+    { reason: 'market-holiday', configure: () => harness.holiday.mockReturnValue({ isHoliday: true, holiday: { label: 'Test holiday' } }) },
+    { reason: 'kill-switch', configure: () => harness.submissionAllowed.mockRejectedValue(new Error('Blocked')) },
+    { reason: 'health-gate', configure: () => harness.prisma.healthCheck.findFirst.mockResolvedValue(null) },
+    { reason: 'user-missing', configure: () => harness.prisma.user.findUnique.mockResolvedValueOnce(null) },
+    { reason: 'operating-mode-RESEARCH', configure: () => harness.prisma.user.findUnique.mockResolvedValueOnce({ operatingMode: 'RESEARCH' }) },
+    { reason: 'no-t212-account', configure: () => harness.prisma.user.findUnique.mockResolvedValueOnce({ operatingMode: 'NORMAL', t212Connected: false, t212IsaConnected: false }) },
+    { reason: 'zero-equity', configure: () => harness.prisma.user.findUnique.mockResolvedValueOnce({ operatingMode: 'NORMAL', riskProfile: 'SMALL_ACCOUNT', t212Connected: true, equity: 0 }) },
+    { reason: 'regime-BEARISH', configure: () => harness.scan.mockResolvedValueOnce({ regime: 'BEARISH', candidates: [], totalScanned: 0, readyCount: 0 }) },
+  ])('preserves the $reason gate and records its outcome', async ({ reason, configure }) => {
+    configure();
+    await runSession();
+
+    expect(latestHeartbeat()).toMatchObject({ reason, decisionEvidence: { stage: reason } });
+    expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+  });
+
+  it('records an early-close skip without changing its session guard', async () => {
+    harness.earlyClose.mockReturnValue('13:00');
+    await runSession('us-mid');
+
+    expect(latestHeartbeat().reason).toBe('early-close');
+    expect(harness.scan).not.toHaveBeenCalled();
+    expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+  });
+
+  it('retains the original fatal rejection after recording an incomplete session', async () => {
+    const error = new Error('Position read failed');
+    harness.prisma.position.findMany.mockRejectedValueOnce(error);
+    const running = runAutoTrade('us');
+    const rejection = expect(running).rejects.toBe(error);
+    await vi.runAllTimersAsync();
+    await rejection;
+
+    expect(latestHeartbeat()).toMatchObject({ reason: 'fatal-error', decisionEvidence: { slate: null } });
+    expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+  });
+
+  it('does not turn a failed additional heartbeat into an execution failure', async () => {
+    harness.autoEnabled.mockResolvedValue(false);
+    harness.prisma.heartbeat.create.mockRejectedValueOnce(new Error('Evidence storage unavailable'));
+    await runSession();
+
+    expect(harness.prisma.$disconnect).toHaveBeenCalledOnce();
+    expect(harness.scan).not.toHaveBeenCalled();
+    expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+  });
+
+  it('records a failed scan instead of implying there were no opportunities', async () => {
+    harness.scan.mockRejectedValue(new Error('Market input unavailable'));
+    await runSession();
+
+    expect(latestHeartbeat()).toMatchObject({ reason: 'scan-failed', decisionEvidence: { slate: null } });
+    expect(harness.prisma.heartbeat.create.mock.lastCall?.[0].data.status).toBe('FAILED');
+    expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+  });
+
+  it('retains the actual below-trigger reason, score time and cached cash on a no-trade session', async () => {
+    setCandidates([candidate('ALPHA', { price: 99 })]);
+    await runSession();
+
+    const saved = latestHeartbeat();
+    expect(saved).toMatchObject({ executed: 0, eligible: 0, decisionEvidence: {
+      context: { account: { t212Cash: 200, cashSource: 'LAST_STORED_SYNC' } },
+      slate: { eligibleOrder: [], candidates: [expect.objectContaining({
+        ticker: 'ALPHA', grade: 'B_GRADE_WATCH', scores: { ...score, scoredAt: score.scoredAt.toISOString() },
+      })] },
+    } });
+    expect(saved.decisionEvidence.slate.candidates[0].reason).toMatch(/breakout not yet confirmed/i);
+    expect(harness.prices).not.toHaveBeenCalled();
+    expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+    expect(JSON.stringify(saved)).not.toContain('test-only-');
+  });
+
+  it('records live-price rejection separately from the original eligible order', async () => {
+    harness.prices.mockResolvedValue({ ALPHA: 99 });
+    await runSession();
+
+    expect(latestHeartbeat()).toMatchObject({ eligible: 0, decisionEvidence: {
+      slate: { eligibleOrder: ['ALPHA'] },
+      liveValidation: [expect.objectContaining({ ticker: 'ALPHA', price: 99, action: 'SKIP' })],
+      attempts: [],
+    } });
+    expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+  });
+
+  it('retains the candidate slate and explicit earnings deferral without submitting', async () => {
+    vi.stubEnv('EARNINGS_DEFERRAL_DAYS', '3');
+    harness.news.mockResolvedValue([{ ticker: 'ALPHA', earnings: { daysUntil: 1 } }]);
+    await runSession();
+
+    expect(latestHeartbeat()).toMatchObject({ eligible: 0, decisionEvidence: {
+      slate: { eligibleOrder: ['ALPHA'] }, context: { earningsDeferredTickers: ['ALPHA'], executionOrder: [] },
+    } });
+    expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+  });
+
+  it('records scan-only candidates without inventing grades or executing orders', async () => {
+    await runSession('scan');
+
+    expect(latestHeartbeat()).toMatchObject({ session: 'scan', decisionEvidence: { slate: { graded: false, eligibleOrder: [] } } });
+    expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+  });
+
+  it('writes the real entry fields and keeps the exact buy, stop and sizing contracts', async () => {
+    await runSession();
+
+    expect(harness.broker.placeLimitOrder).toHaveBeenCalledExactlyOnceWith({ ticker: 'ALPHA_US_EQ', quantity: 0.5, limitPrice: 102.4, timeValidity: 'DAY' });
+    expect(harness.broker.placeStopOrder).toHaveBeenCalledWith(expect.objectContaining({ ticker: 'ALPHA_US_EQ', quantity: -0.5, stopPrice: 94.75 }));
+    const entry = harness.transaction.tradeLog.create.mock.lastCall?.[0].data;
+    expect(entry).toMatchObject({
+      tradeType: 'ENTRY', decisionPrice: 100.5, decisionAt: new Date('2026-09-14T13:45:00Z'),
+      limitPrice: 102.4, entryExtensionPct: 0.5, actualFill: 100.75,
+      ncsScore: 80, bqsScore: 75, fwsScore: 10,
+    });
+    expect(entry.brokerSlippagePct).toBeCloseTo(0.24875622);
+    const saved = latestHeartbeat();
+    expect(saved).toMatchObject({ executed: 1, failed: 0, unprotected: 0, decisionEvidence: {
+      attempts: [expect.objectContaining({
+        ticker: 'ALPHA', shares: 0.5, limitPrice: 102.4,
+        result: expect.objectContaining({ success: true, stopPlaced: true }),
+      })],
+    } });
+    const complete = harness.prisma.executionLog.create.mock.calls.find(([call]) => call.data.phase === 'COMPLETE')?.[0].data;
+    expect(JSON.parse(complete.requestBody)).toMatchObject({ decisionEvidence: {
+      sessionId: saved.decisionEvidence.sessionId, tradeLogPersisted: true, missingDecisionFields: [],
+    } });
+  });
+
+  it('keeps ranking and the two-attempt cap while retaining the unattempted eligible candidate', async () => {
+    setCandidates([candidate('GAMMA', { rankScore: 60 }), candidate('BETA', { rankScore: 80 }), candidate('ALPHA', { rankScore: 90 })]);
+    await runSession();
+
+    expect(harness.broker.placeLimitOrder.mock.calls.map(([request]) => request.ticker)).toEqual(['ALPHA_US_EQ', 'BETA_US_EQ']);
+    expect(latestHeartbeat()).toMatchObject({ executed: 2, decisionEvidence: { slate: { eligibleOrder: ['ALPHA', 'BETA', 'GAMMA'] } } });
+    expect(latestHeartbeat().skipReasons).toContainEqual({ ticker: 'GAMMA', reason: 'Session attempt cap reached (2)' });
+  });
+
+  it('retains a risk rejection for the second candidate without bypassing concentration', async () => {
+    setCandidates([candidate('ALPHA', { rankScore: 90 }), candidate('BETA', { rankScore: 80 })]);
+    harness.prisma.stock.findFirst.mockImplementation(async ({ where }: { where: { ticker: string } }) => ({
+      id: where.ticker, ticker: where.ticker, t212Ticker: `${where.ticker}_US_EQ`, currency: 'USD',
+      sleeve: 'CORE', sector: 'Energy', cluster: 'Energy', isaEligible: false,
+    }));
+    await runSession();
+
+    expect(harness.broker.placeLimitOrder).toHaveBeenCalledOnce();
+    expect(latestHeartbeat().skipReasons).toContainEqual(expect.objectContaining({ ticker: 'BETA', reason: expect.stringContaining('Cluster Concentration') }));
+    expect(latestHeartbeat().decisionEvidence.sizing[1].gateResults).toContainEqual(expect.objectContaining({ gate: 'Cluster Concentration', passed: false }));
+  });
+
+  it('exposes trade-log failure without altering the protected filled position', async () => {
+    harness.transaction.tradeLog.create.mockRejectedValue(new Error('Trade log unavailable'));
+    await runSession();
+
+    expect(harness.broker.placeLimitOrder).toHaveBeenCalledOnce();
+    expect(harness.broker.placeStopOrder).toHaveBeenCalledOnce();
+    expect(latestHeartbeat()).toMatchObject({ executed: 1, unprotected: 0 });
+    const complete = harness.prisma.executionLog.create.mock.calls.find(([call]) => call.data.phase === 'COMPLETE')?.[0].data;
+    expect(JSON.parse(complete.requestBody).decisionEvidence.tradeLogPersisted).toBe(false);
+    expect(console.warn).toHaveBeenCalledWith('Auto-trade entry evidence incomplete', expect.objectContaining({ tradeLogPersisted: false }));
+  });
+
+  it('does not let either additional log sink affect order submission', async () => {
+    harness.logger.info.mockImplementation((message: string) => {
+      if (message.startsWith('Auto-trade decision')) throw new Error('Log sink unavailable');
+    });
+    await runSession();
+
+    expect(harness.broker.placeLimitOrder).toHaveBeenCalledExactlyOnceWith({ ticker: 'ALPHA_US_EQ', quantity: 0.5, limitPrice: 102.4, timeValidity: 'DAY' });
+    expect(latestHeartbeat().decisionEvidence.context).toMatchObject({ preExecutionLogFailed: true, preSubmissionLogFailed: true });
   });
 });
