@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
-import { generateSignals, comboFilter, type Signal, type Bar } from './backtest-entry-signal';
+import type { Signal, Bar } from './backtest-entry-signal';
+import { ATR_STOP_MULTIPLIER, ATR_TRAILING_MULTIPLIER, TRAIL_ACTIVATION_R, type ProtectionLevel } from '../src/types';
 
 process.env.HYBRIDTURTLE_SKIP_STARTUP_PRECACHE = 'true';
 const prisma = new PrismaClient();
@@ -14,9 +15,9 @@ const prisma = new PrismaClient();
  * produced the entry conclusion that the 5-year backtest later overturned.
  * With ~11,800 stored signals the question can be answered properly.
  *
- * It matters now because the entry turned out to be roughly FLAT rather than
- * broken: a flat entry with a bad exit loses money, and a flat entry with a
- * good exit does not. So the exit is the likeliest cause of the live losses.
+ * These are structural breakout experiments, not a replay of the exact live
+ * shortlist or a capital-constrained portfolio. The LIVE row adds the current
+ * nightly stop policy; the other rows deliberately isolate simpler exit rules.
  *
  * UNITS
  * Results are in R (multiples of initial risk). R is the correct comparison
@@ -47,17 +48,15 @@ function arg(name: string, fallback: number): number {
   const hit = process.argv.find((a) => a.startsWith(`--${name}=`));
   if (!hit) return fallback;
   const n = Number(hit.split('=')[1]);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+  return Number.isFinite(n) && (name === 'cost-bps' ? n >= 0 : n > 0) ? n : fallback;
 }
 
 /**
  * Execution friction.
  *
- * The idealised backtest enters at the signal bar's CLOSE. Live, the scan runs
- * on closing data and the auto-trade session places its order in the FOLLOWING
- * session, so the real fill is a bar later and can gap. Two further costs are
- * unavoidable on this broker: an FX fee on non-GBP instruments (0.15% each way)
- * and the bid/ask spread.
+ * The idealised backtest enters at the signal bar's CLOSE. The next-open model
+ * is a daily-data approximation, not a replay of the intraday auto-trade
+ * sessions. A price-based cost allowance covers assumed FX fees and spread.
  *
  * `nextOpen` therefore models: fill at the next bar's open, skip the trade if
  * that open is already above the no-chase ceiling (trigger + 1.2 ATR), and
@@ -76,14 +75,19 @@ export interface Friction {
   enforceChase: boolean;
 }
 
-interface ExitRule {
+interface LiveStopPolicy {
+  calculateATR: typeof import('../src/lib/market-data').calculateATR;
+  calculateStopRecommendation: typeof import('../src/lib/stop-manager').calculateStopRecommendation;
+}
+
+export interface ExitRule {
   name: string;
   /** Initial stop distance in ATR multiples. */
   stopAtr: number;
+  minimumStopFraction?: number;
   /** Trailing stop distance in ATR multiples from the running high close. */
   trailAtr: number;
-  /** Profit in R that must be reached before the trail engages.
-   *  0 reproduces production, where the ATR trail ratchets from day one. */
+  /** Profit in R that must be reached before the trail engages. */
   gateR: number | null;
   /** Optional fixed profit target in R. */
   targetR?: number;
@@ -93,15 +97,25 @@ interface ExitRule {
    *  running intraday HIGH. Highs match how a resting broker stop actually
    *  executes, but sit tighter for the same multiple. */
   trailFrom?: 'close' | 'high';
-  /** How the stop triggers. 'intraday' (default, = production) fills when a bar's
-   *  low touches the stop, as a resting GTC order does. 'close' only exits when a
-   *  bar CLOSES below the stop and then fills at the next open — it ignores
-   *  intraday noise but forfeits the resting order, so gaps can lose beyond 1R. */
+  /** Intraday stops can gap through their level. Close-confirmed stops wait
+   *  for the next open and can incur further losses before execution. */
   stopBasis?: 'intraday' | 'close';
+  liveStopPolicy?: LiveStopPolicy;
+}
+
+export function createLiveExitRule(liveStopPolicy: LiveStopPolicy): ExitRule {
+  return {
+    name: 'LIVE rolling ATR + R-protection',
+    stopAtr: ATR_STOP_MULTIPLIER,
+    minimumStopFraction: 0.005,
+    trailAtr: ATR_TRAILING_MULTIPLIER,
+    gateR: TRAIL_ACTIVATION_R,
+    liveStopPolicy,
+  };
 }
 
 const RULES: ExitRule[] = [
-  { name: 'A  LIVE 1.5ATR, ungated trail', stopAtr: 1.5, trailAtr: 1.5, gateR: 0 },
+  { name: 'A  legacy 1.5ATR, trail only', stopAtr: 1.5, trailAtr: 1.5, gateR: 0 },
   { name: 'B  1.5ATR, trail after +1R', stopAtr: 1.5, trailAtr: 1.5, gateR: 1 },
   { name: 'C  2.5ATR, trail after +1R', stopAtr: 2.5, trailAtr: 2.5, gateR: 1 },
   { name: 'D  2.5ATR, trail after +2R', stopAtr: 2.5, trailAtr: 2.5, gateR: 2 },
@@ -111,7 +125,7 @@ const RULES: ExitRule[] = [
   { name: 'H  2.5ATR, no trail, hold 20d', stopAtr: 2.5, trailAtr: 99, gateR: null, timeExit: 20 },
   { name: 'I  2.5ATR, no trail, hold 40d', stopAtr: 2.5, trailAtr: 99, gateR: null, timeExit: 40 },
   { name: 'J  3.0ATR, no trail, hold 40d', stopAtr: 3.0, trailAtr: 99, gateR: null, timeExit: 40 },
-  // E is the live rule. K-N vary one thing at a time against it.
+  // K-N vary the simplified, fixed-ATR rule E; LIVE is reported separately.
   { name: 'K  =E but trail from HIGH', stopAtr: 3.0, trailAtr: 3.0, gateR: 2, trailFrom: 'high' },
   { name: 'L  =E but close-confirmed stop', stopAtr: 3.0, trailAtr: 3.0, gateR: 2, stopBasis: 'close' },
   { name: 'M  =K widened to 3.5 trail', stopAtr: 3.0, trailAtr: 3.5, gateR: 2, trailFrom: 'high' },
@@ -125,48 +139,108 @@ const RULES: ExitRule[] = [
 export function resolveEntry(s: Pick<Signal, 'close' | 'atr' | 'trigger' | 'forward'>, f: Friction):
   { entry: number; forward: Bar[] } | null {
   if (f.entry === 'close') return { entry: s.close, forward: s.forward };
-  if (s.forward.length < 2) return null;
+  if (s.forward.length === 0) return null;
   const fill = s.forward[0].open;
-  if (!(fill > 0)) return null;
+  if (!(fill > 0) || !Number.isFinite(fill)) return null;
   // Live places a bounded limit order; a gap above the ceiling simply does not fill.
   if (f.enforceChase && fill > s.trigger + NO_CHASE_ATR * s.atr) return null;
-  return { entry: fill, forward: s.forward.slice(1) };
+  if (f.enforceChase && fill < s.trigger) return null;
+  return { entry: fill, forward: s.forward };
+}
+
+export interface ReplayStopState {
+  stop: number;
+  highestClose: number;
+  highestHigh: number;
+  rawTrailingStop: number;
+  protectionLevel: ProtectionLevel;
+}
+
+export function initialReplayStop(entry: number, riskPerShare: number): ReplayStopState {
+  return {
+    stop: entry - riskPerShare,
+    highestClose: entry,
+    highestHigh: entry,
+    rawTrailingStop: entry - riskPerShare,
+    protectionLevel: 'INITIAL',
+  };
+}
+
+export function advanceReplayStop(
+  previous: ReplayStopState, entry: number, riskPerShare: number,
+  currentBar: Bar, currentATR: number, rule: ExitRule,
+): ReplayStopState {
+  const state = { ...previous };
+  state.highestClose = Math.max(previous.highestClose, currentBar.close);
+  state.highestHigh = Math.max(previous.highestHigh, currentBar.high);
+  const policy = rule.liveStopPolicy;
+  const protection = policy?.calculateStopRecommendation(
+    currentBar.close, entry, riskPerShare, previous.stop, previous.protectionLevel, currentATR,
+  );
+  if (protection) {
+    state.stop = protection.newStop;
+    state.protectionLevel = protection.newLevel;
+  }
+  if (rule.gateR !== null && (state.highestClose - entry) / riskPerShare >= rule.gateR) {
+    const anchor = rule.trailFrom === 'high' ? state.highestHigh : state.highestClose;
+    state.rawTrailingStop = Math.max(previous.rawTrailingStop, previous.stop, anchor - rule.trailAtr * currentATR);
+    if (!policy) {
+      state.stop = Math.max(state.stop, state.rawTrailingStop);
+    } else {
+      const roundedTrailingStop = Math.round(state.rawTrailingStop * 100) / 100;
+      const roundedPreviousStop = Math.round(previous.stop * 100) / 100;
+      if (state.highestClose - roundedTrailingStop >= currentATR
+        && roundedTrailingStop > roundedPreviousStop + 0.004
+        && roundedTrailingStop > state.stop) {
+        state.stop = roundedTrailingStop;
+        state.protectionLevel = previous.protectionLevel === 'INITIAL' || previous.protectionLevel === 'BREAKEVEN'
+          ? 'TRAILING_ATR' : previous.protectionLevel;
+      }
+    }
+  }
+  return state;
 }
 
 /** Simulate one rule on one signal. Returns the outcome in R. */
-export function simulate(entry: number, atr: number, forward: Bar[], rule: ExitRule, costBps = 0): number | null {
-  if (!(atr > 0) || !(entry > 0) || forward.length === 0) return null;
-  const R = rule.stopAtr * atr;
-  let stop = entry - R;
-  let highClose = entry;
-  let highHigh = entry;
-  const anchorOn = rule.trailFrom ?? 'close';
+export function simulate(entry: number, atr: number, forward: Bar[], rule: ExitRule, costBps = 0, history: Bar[] = [], entryTrigger = entry): number | null {
+  if (![entry, atr, rule.stopAtr, rule.trailAtr].every(value => Number.isFinite(value) && value > 0)
+    || !Number.isFinite(costBps) || costBps < 0 || forward.length === 0) return null;
+  if (rule.liveStopPolicy && history.length < 14) return null;
+  const riskPerShare = Math.max(rule.stopAtr * atr, (rule.minimumStopFraction ?? 0) * entryTrigger);
+  let state = initialReplayStop(entry, riskPerShare);
+  const atrHistory = history.slice(-14);
   const triggerOn = rule.stopBasis ?? 'intraday';
 
   // Round-trip cost expressed in R, so it scales correctly against stop width.
-  const costR = (costBps / 10_000) * entry / R;
+  const costR = (costBps / 10_000) * entry / riskPerShare;
 
   const limit = Math.min(forward.length, rule.timeExit ?? MAX_HOLD);
-  for (let k = 0; k < limit; k++) {
-    const b = forward[k];
+  for (let barIndex = 0; barIndex < limit; barIndex++) {
+    const currentBar = forward[barIndex];
+    const targetPrice = rule.targetR ? entry + rule.targetR * riskPerShare : null;
+    if (targetPrice !== null && currentBar.open >= targetPrice) {
+      return (currentBar.open - entry) / riskPerShare - costR;
+    }
     if (triggerOn === 'intraday') {
       // Stop assumed to fill before any target on the same bar.
-      if (b.low <= stop) return (stop - entry) / R - costR;
-    } else if (b.close < stop) {
+      if (currentBar.low <= state.stop) return (Math.min(state.stop, currentBar.open) - entry) / riskPerShare - costR;
+    }
+    if (targetPrice !== null && currentBar.high >= targetPrice) return rule.targetR! - costR;
+    if (triggerOn === 'close' && currentBar.close < state.stop) {
       // No resting order, so the fill is the next open and a gap can exceed 1R.
-      const next = forward[k + 1];
-      const exitPx = next && next.open > 0 ? next.open : b.close;
-      return (exitPx - entry) / R - costR;
+      const next = forward[barIndex + 1];
+      if (!next || !(next.open > 0) || !Number.isFinite(next.open)) return null;
+      return (next.open - entry) / riskPerShare - costR;
     }
-    if (rule.targetR && b.high >= entry + rule.targetR * R) return rule.targetR - costR;
-    if (b.close > highClose) highClose = b.close;
-    if (b.high > highHigh) highHigh = b.high;
-    if (rule.gateR !== null && (highClose - entry) / R >= rule.gateR) {
-      const anchor = anchorOn === 'high' ? highHigh : highClose;
-      stop = Math.max(stop, anchor - rule.trailAtr * atr);
-    }
+    const policy = rule.liveStopPolicy;
+    const currentATR = policy ? policy.calculateATR([...atrHistory, currentBar].reverse(), 14) : atr;
+    if (!(currentATR > 0) || !Number.isFinite(currentATR)) return null;
+    atrHistory.push(currentBar);
+    if (atrHistory.length > 14) atrHistory.shift();
+
+    state = advanceReplayStop(state, entry, riskPerShare, currentBar, currentATR, rule);
   }
-  return (forward[limit - 1].close - entry) / R - costR;
+  return (forward[limit - 1].close - entry) / riskPerShare - costR;
 }
 
 const mean = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
@@ -205,12 +279,17 @@ function line(label: string, rows: { date: Date; r: number }[]): void {
 }
 
 async function main(): Promise<void> {
+  const { generateSignals, comboFilter } = await import('./backtest-entry-signal');
   console.log('Phase 2b — exit rules with execution friction\n');
 
-  const signals = await generateSignals({ limit: arg('limit', Number.MAX_SAFE_INTEGER), captureForward: MAX_HOLD });
+  const { calculateATR } = await import('../src/lib/market-data');
+  const { calculateStopRecommendation } = await import('../src/lib/stop-manager');
+  const liveRule = createLiveExitRule({ calculateATR, calculateStopRecommendation });
+  const comparisonRules = [liveRule, ...RULES];
+  const signals = await generateSignals({ limit: arg('limit', Number.MAX_SAFE_INTEGER), captureForward: MAX_HOLD + 1 });
   console.log(`\nSignals: ${signals.length}`);
-  const usable = signals.filter((s) => s.forward.length >= 5 && s.atr > 0);
-  console.log(`Usable (>=5 forward bars): ${usable.length}\n${'='.repeat(88)}`);
+  const usable = signals.filter((s) => s.forward.length >= MAX_HOLD + 1 && s.atr > 0);
+  console.log(`Complete ${MAX_HOLD}-bar windows plus next-open exit: ${usable.length}; incomplete excluded: ${signals.length - usable.length}\n${'='.repeat(88)}`);
   if (usable.length === 0) { await prisma.$disconnect(); return; }
 
   const isCombo = comboFilter(signals);
@@ -221,7 +300,7 @@ async function main(): Promise<void> {
     for (const s of set) {
       const e = resolveEntry(s, f);
       if (!e) continue;
-      const r = simulate(e.entry, s.atr, e.forward, rule, f.costBps);
+      const r = simulate(e.entry, s.atr, e.forward, rule, f.costBps, s.history, s.trigger);
       if (r !== null) out.push({ date: s.date, r });
     }
     return out;
@@ -234,39 +313,41 @@ async function main(): Promise<void> {
 
   // How many signals survive a realistic, bounded limit order?
   const filled = combo.filter((s) => resolveEntry(s, REAL) !== null).length;
-  console.log(`Combo signals: ${combo.length}; fillable next-open within the no-chase ceiling: ${filled} (${((filled / combo.length) * 100).toFixed(0)}%)`);
+  console.log(`Combo signals: ${combo.length}; next-open between trigger and chase ceiling: ${filled} (${(combo.length ? (filled / combo.length) * 100 : 0).toFixed(0)}%)`);
   console.log(`Round-trip cost modelled: ${COST_BPS} bps of entry price\n`);
+  console.log('LIVE models the nightly stop policy, not the full trading system. A-N are simplified fixed-entry-ATR comparisons.');
+  console.log('Daily next-open fills and successful next-session broker stop updates are approximations.');
 
   head('ALL SIGNALS — idealised (signal-bar close, no costs)');
-  for (const rule of RULES) line(rule.name, run(usable, rule, IDEAL));
+  for (const rule of comparisonRules) line(rule.name, run(usable, rule, IDEAL));
 
   head('ALL SIGNALS — realistic (next-open fill, chase ceiling, costs)');
-  for (const rule of RULES) line(rule.name, run(usable, rule, REAL));
+  for (const rule of comparisonRules) line(rule.name, run(usable, rule, REAL));
 
   head('COMBO ENTRIES — realistic');
-  for (const rule of RULES) line(rule.name, run(combo, rule, REAL));
+  for (const rule of comparisonRules) line(rule.name, run(combo, rule, REAL));
 
   const test = combo.filter((s) => s.date.getUTCFullYear() >= 2025);
-  head(`COMBO, TEST PERIOD (>=2025) — realistic — n=${test.length}`);
-  for (const rule of RULES) line(rule.name, run(test, rule, REAL));
+  head(`COMBO, PREVIOUSLY INSPECTED PERIOD (>=2025) — n=${test.length}`);
+  for (const rule of comparisonRules) line(rule.name, run(test, rule, REAL));
 
-  head('COST SENSITIVITY — combo, next-open, rule E vs live rule A');
+  head('COST SENSITIVITY — combo, next-open, LIVE vs simplified A/E');
   for (const bps of [0, 25, 50, 75, 100, 150]) {
     const f: Friction = { entry: 'nextOpen', costBps: bps, enforceChase: true };
-    line(`  A live      @ ${String(bps).padStart(3)}bps`, run(combo, RULES[0], f));
+    line(`  LIVE        @ ${String(bps).padStart(3)}bps`, run(combo, liveRule, f));
+    line(`  A legacy    @ ${String(bps).padStart(3)}bps`, run(combo, RULES[0], f));
     line(`  E 3ATR/+2R  @ ${String(bps).padStart(3)}bps`, run(combo, RULES[4], f));
   }
 
-  head('ENTRY-MECHANISM ISOLATION — combo, rule E');
-  line('ideal close, no cost', run(combo, RULES[4], IDEAL));
-  line('next-open, no cost', run(combo, RULES[4], REAL_NOCOST));
-  line(`next-open + ${COST_BPS}bps`, run(combo, RULES[4], REAL));
+  head('ENTRY-MECHANISM ISOLATION — combo, LIVE');
+  line('ideal close, no cost', run(combo, liveRule, IDEAL));
+  line('next-open, no cost', run(combo, liveRule, REAL_NOCOST));
+  line(`next-open + ${COST_BPS}bps`, run(combo, liveRule, REAL));
 
-  // Close-confirmed stops give up the resting broker order, so a gap can lose far
-  // more than 1R. Expectancy alone would hide that, hence the tail columns.
-  console.log('\nTAIL RISK — combo, realistic. E is live; K/L/M/N are the variants.');
+  // Both resting and close-confirmed stops can lose beyond 1R on gaps.
+  console.log('\nTAIL RISK — combo, realistic. LIVE plus simplified E/K/L/M/N.');
   console.log(`${''.padEnd(32)} ${'n'.padStart(6)}  ${'avgR'.padStart(7)}  ${'worstR'.padStart(7)}  ${'<-1R%'.padStart(6)}  ${'<-2R%'.padStart(6)}`);
-  for (const rule of [RULES[4], RULES[10], RULES[11], RULES[12], RULES[13]]) {
+  for (const rule of [liveRule, RULES[4], RULES[10], RULES[11], RULES[12], RULES[13]]) {
     const rs = run(combo, rule, REAL).map((x) => x.r);
     if (rs.length === 0) { console.log(`${rule.name.padEnd(32)} ${'—'.padStart(6)}`); continue; }
     const worse1 = (rs.filter((r) => r < -1).length / rs.length) * 100;
@@ -278,7 +359,11 @@ async function main(): Promise<void> {
   }
 
   console.log('\nR is per-trade expectancy in units of initial risk.');
-  console.log('byDayR collapses each signal-day to one observation before averaging.');
+  console.log('Price-only results exclude dividends and FX movements; costs are an assumed round-trip price haircut.');
+  console.log('Overlapping signals are not an investable portfolio: no capital, position-count, ranking or concentration constraints are replayed.');
+  console.log('byDayR groups signal days; t remains descriptive because holding periods overlap.');
+  console.log('Tail thresholds are net of costs: an ordinary stop loss plus fees is already below -1R.');
+  console.log('The >=2025 period is not a fresh holdout. Current-universe and incomplete-history selection can bias results.');
   await prisma.$disconnect();
 }
 

@@ -1,9 +1,50 @@
-import { describe, it, expect } from 'vitest';
-import { byDayStats, type Signal } from '../../../scripts/backtest-entry-signal';
+import { describe, it, expect, vi } from 'vitest';
+import { byDayStats, generateSignals, type Signal } from '../../../scripts/backtest-entry-signal';
+
+const { dailyBars } = vi.hoisted(() => ({ dailyBars: vi.fn() }));
+vi.mock('@prisma/client', () => ({
+  PrismaClient: class {
+    instrument = {
+      findUnique: vi.fn().mockResolvedValue({ id: 'spy' }),
+      findMany: vi.fn().mockResolvedValue([{ id: 'stock', symbol: 'TEST' }]),
+    };
+    stock = { findMany: vi.fn().mockResolvedValue([{ ticker: 'TEST', sleeve: 'CORE' }]) };
+    dailyBar = { findMany: dailyBars };
+  },
+}));
+vi.mock('@/lib/prisma', () => ({ default: {} }));
 
 const sig = (date: string, excess: number): Signal => ({
   symbol: 'X', sleeve: 'CORE', date: new Date(date), close: 100, atrPercent: 3, atr: 3, trigger: 99,
   extensionAtr: 0.1, runup20: 5, fwdExcess: excess, spyAboveMa200: true, forward: [],
+});
+
+describe('generateSignals historical inputs', () => {
+  it('keeps OHLC and benchmark prices on the raw basis and captures strictly prior ATR history', async () => {
+    const chronological = Array.from({ length: 320 }, (_, index) => {
+      const close = 100 + index;
+      return {
+        date: new Date(Date.UTC(2024, 0, index + 1)),
+        open: close - 0.1, high: close + 0.1, low: close - 0.1, close,
+        adjustedClose: close * (0.5 + index / 1000), volume: 1000,
+      };
+    });
+    dailyBars.mockImplementation(async ({ where }: { where: { instrumentId: string } }) => (
+      where.instrumentId === 'spy' ? chronological : [...chronological].reverse()
+    ));
+    const signals = await generateSignals({ captureForward: 61 });
+    expect(signals.length).toBeGreaterThan(0);
+    for (const signal of signals) {
+      expect(signal.close).toBeGreaterThan(300);
+      expect(signal.atr).toBeCloseTo(1.1);
+      expect(signal.fwdExcess).toBeCloseTo(0);
+      expect(signal.history).toHaveLength(14);
+      expect(signal.history![13].date).toEqual(signal.date);
+      expect(signal.history![13].close).toBe(signal.close);
+      expect(signal.forward[0].date.getTime()).toBeGreaterThan(signal.date.getTime());
+      expect(signal.forward[0].close).toBe(signal.close + 1);
+    }
+  });
 });
 
 describe('byDayStats — clustering correction', () => {

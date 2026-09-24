@@ -29,22 +29,19 @@ const prisma = new PrismaClient();
  *
  * WHAT IS NOT REPLICATED
  * The NCS / FWS / BQS composite scores, which are multi-module aggregates.
- * Two reasons this is acceptable: (1) every live trade in the sample DID pass
- * those composites and still underperformed SPY by 7.11%, so they demonstrably
- * do not rescue the signal; (2) if the structural signal has no edge, the
- * composites are refinements on a broken base. Treat results as measuring the
- * BREAKOUT CONCEPT, not the exact production shortlist.
+ * Treat results as measuring the BREAKOUT CONCEPT, not the exact production
+ * shortlist or an investable portfolio. All OHLC values use the same raw-price
+ * basis. Returns exclude dividends, FX movements, and portfolio constraints.
  *
  * SCORING
  * Mean 20-trading-day excess return vs SPY from the signal bar's close. Win
- * rate and R-multiple are deliberately not used: they depend on exit rules,
- * and Phase 1 showed no exit rule rescues a negative-edge entry.
+ * rate and R-multiple are deliberately not used: they depend on exit rules.
  *
  * INDEPENDENCE
  * Signals cluster (many correlated names fire the same day), so a naive t-stat
  * across signals overstates significance. Both are reported: per-signal, and
- * per-signal-day (average excess per day, then t-test across days). The
- * per-day figure is the honest one.
+ * per-signal-day (average excess per day, then t-test across days). These
+ * descriptive t-statistics still do not adjust for overlapping holding periods.
  *
  * Read-only. No network calls.
  *
@@ -89,6 +86,7 @@ export interface Signal {
   /** Chronological bars AFTER the signal bar, for exit simulation. Empty
    *  unless generateSignals was called with captureForward > 0. */
   forward: Bar[];
+  history?: Bar[];
 }
 
 const mean = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
@@ -166,7 +164,7 @@ export async function generateSignals(opts: {
     orderBy: { date: 'asc' },
     select: { date: true, close: true, adjustedClose: true },
   });
-  const spyAsc = spyRows.map((r) => ({ date: r.date, close: Number(r.adjustedClose ?? r.close) }));
+  const spyAsc = spyRows.map((r) => ({ date: r.date, close: Number(r.close) }));
   const spyTimes = spyAsc.map((b) => b.date.getTime());
   console.log(`SPY: ${spyAsc.length} bars`);
 
@@ -222,7 +220,7 @@ export async function generateSignals(opts: {
       open: Number(r.open),
       high: Number(r.high),
       low: Number(r.low),
-      close: Number(r.adjustedClose ?? r.close),
+      close: Number(r.close),
       volume: Number(r.volume),
     }));
 
@@ -281,6 +279,7 @@ export async function generateSignals(opts: {
         symbol: inst.symbol, sleeve, date: asOf[0].date, close: price, atrPercent, atr, trigger,
         extensionAtr, runup20, fwdExcess: fwd - spyFwd,
         spyAboveMa200: spyRegimeBullish(t), forward,
+        history: capture > 0 ? asOf.slice(0, 14).reverse() : [],
       });
     }
   }
@@ -289,7 +288,7 @@ export async function generateSignals(opts: {
 }
 
 async function runReports(signals: Signal[]): Promise<void> {
-  header('BASELINE — the live entry rule as implemented');
+  header('BASELINE — structural breakout approximation');
   report('all signals', signals);
 
   header('BY CALENDAR YEAR — is it always bad, or just 2026?');
@@ -340,11 +339,12 @@ async function runReports(signals: Signal[]): Promise<void> {
   header(`COMBINATION — regime + runup>=${runupCut.toFixed(1)}% + not HIGH_RISK (cut from train only)`);
   report('baseline  TRAIN (<2025)', train);
   report('combo     TRAIN (<2025)', train.filter(combo));
-  report('baseline  TEST  (>=2025)', test);
-  report('combo     TEST  (>=2025)', test.filter(combo));
+  report('baseline  >=2025 (inspected)', test);
+  report('combo     >=2025 (inspected)', test.filter(combo));
 
-  console.log(`\nGate: positive byDay mean with byDay t > 2 over 200+ signals, not confined to one year.`);
-  console.log(`The TEST row is the one that counts — TRAIN informed the thresholds.`);
+  console.log('\nPrice-only returns: dividends, FX movements, portfolio limits and execution costs are excluded.');
+  console.log('By-day t is descriptive: overlapping holding periods remain correlated.');
+  console.log('The >=2025 period has already been inspected; it is not a fresh holdout for new parameter choices.');
 }
 
 /** Exported so backtest-exit-rules.ts applies the identical entry tilt. */

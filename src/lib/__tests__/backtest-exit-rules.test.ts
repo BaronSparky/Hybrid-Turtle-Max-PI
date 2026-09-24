@@ -15,6 +15,20 @@ describe('simulate — exit rule engine', () => {
     expect(r).toBeCloseTo(-1, 6);
   });
 
+  it('fills a gap below the initial stop at the open, including costs', () => {
+    const result = simulate(ENTRY, ATR, [bar(74, 68, 72, 70)], {
+      name: 'gap', stopAtr: 1.5, trailAtr: 1.5, gateR: null,
+    }, 50);
+    expect(result).toBeCloseTo(-2 - 0.5 / 15, 6);
+  });
+
+  it('fills a gap below a raised trailing stop at the open', () => {
+    const result = simulate(ENTRY, ATR, [bar(131, 99, 130, 100), bar(110, 99, 108, 100)], {
+      name: 'trailing gap', stopAtr: 1.5, trailAtr: 1.5, gateR: 1,
+    });
+    expect(result).toBe(0);
+  });
+
   it('takes the stop, not the target, when one bar spans both', () => {
     // Bar reaches +2R (130) and also breaks the stop (85). Conservative = stop.
     const r = simulate(ENTRY, ATR, [bar(131, 84, 120)], {
@@ -28,6 +42,12 @@ describe('simulate — exit rule engine', () => {
       name: 'x', stopAtr: 1.5, trailAtr: 1.5, gateR: null, targetR: 2,
     });
     expect(r).toBeCloseTo(2, 6);
+  });
+
+  it('fills a target at a higher opening price before a later intraday stop breach', () => {
+    expect(simulate(ENTRY, ATR, [bar(141, 84, 110, 140)], {
+      name: 'opening target', stopAtr: 1.5, trailAtr: 99, gateR: null, targetR: 2,
+    })).toBeCloseTo(40 / 15);
   });
 
   it('does not trail below the initial stop before the gate is reached', () => {
@@ -116,19 +136,25 @@ describe('stopBasis — close-confirmed stops', () => {
     expect(r).toBeCloseTo((78 - 100) / 15, 6);
   });
 
-  it('can lose more than 1R on a gap, because there is no resting order', () => {
+  it('can lose more than a resting stop when confirmation delays the exit', () => {
     // Close 70 confirms, next open gaps to 60. Intraday basis would have filled at 85.
-    const bars = [bar(101, 69, 70), bar(65, 55, 62, 60)];
+    const bars = [bar(101, 69, 70, 100), bar(65, 55, 62, 60)];
     const closeBased = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null, stopBasis: 'close' })!;
     const intraday = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null })!;
     expect(closeBased).toBeLessThan(-2);
     expect(intraday).toBeCloseTo(-1, 6);
   });
 
-  it('falls back to the confirming close when no next bar exists', () => {
+  it('rejects an unobservable next-open exit instead of inventing a same-close fill', () => {
     const bars = [bar(101, 79, 80)];
     const r = simulate(ENTRY, ATR, bars, { name: 'x', stopAtr: 1.5, trailAtr: 99, gateR: null, stopBasis: 'close' });
-    expect(r).toBeCloseTo((80 - 100) / 15, 6);
+    expect(r).toBeNull();
+  });
+
+  it('fills an intraday target before a later close-confirmed stop', () => {
+    expect(simulate(ENTRY, ATR, [bar(131, 79, 80, 100)], {
+      name: 'target before close', stopAtr: 1.5, trailAtr: 99, gateR: null, targetR: 2, stopBasis: 'close',
+    })).toBe(2);
   });
 });
 
@@ -168,16 +194,50 @@ describe('resolveEntry — realistic fill modelling', () => {
     expect(r!.forward).toHaveLength(2);
   });
 
-  it('fills at the next bar open and consumes that bar', () => {
+  it('fills at the next bar open and retains that bar for exits', () => {
     const r = resolveEntry({ ...base, forward: fwd(101) }, { entry: 'nextOpen', costBps: 0, enforceChase: false });
     expect(r!.entry).toBe(101);
-    expect(r!.forward).toHaveLength(1); // entry bar is no longer available to exit on
+    expect(r!.forward).toHaveLength(2);
+    expect(r!.forward[0].open).toBe(101);
+  });
+
+  it('stops out on the entry day instead of reporting a later recovery as profit', () => {
+    const resolved = resolveEntry({
+      close: 100, atr: 5, trigger: 100,
+      forward: [bar(101, 84, 95, 100), bar(105, 94, 103, 96)],
+    }, { entry: 'nextOpen', costBps: 50, enforceChase: true });
+    expect(resolved).not.toBeNull();
+    expect(simulate(resolved!.entry, 5, resolved!.forward, {
+      name: 'entry-day stop', stopAtr: 3, trailAtr: 3, gateR: 2,
+    }, 50)).toBeCloseTo(-1 - 0.5 / 15, 6);
+  });
+
+  it('can enter and stop out when only one forward bar is available', () => {
+    const resolved = resolveEntry({ ...base, forward: [bar(101, 84, 95, 100)] }, {
+      entry: 'nextOpen', costBps: 0, enforceChase: true,
+    });
+    expect(resolved).not.toBeNull();
+    expect(simulate(resolved!.entry, ATR, resolved!.forward, {
+      name: 'single bar', stopAtr: 1.5, trailAtr: 1.5, gateR: null,
+    })).toBe(-1);
   });
 
   it('skips the trade when the open gaps above the no-chase ceiling', () => {
     // ceiling = trigger 98 + 1.2*10 = 110; an open of 115 cannot fill a bounded limit
     const r = resolveEntry({ ...base, forward: fwd(115) }, { entry: 'nextOpen', costBps: 0, enforceChase: true });
     expect(r).toBeNull();
+  });
+
+  it('does not buy a breakout that has failed below its trigger at the open', () => {
+    expect(resolveEntry({ ...base, forward: fwd(97) }, {
+      entry: 'nextOpen', costBps: 0, enforceChase: true,
+    })).toBeNull();
+  });
+
+  it('accepts a fill exactly at the trigger', () => {
+    expect(resolveEntry({ ...base, forward: fwd(base.trigger) }, {
+      entry: 'nextOpen', costBps: 0, enforceChase: true,
+    })?.entry).toBe(base.trigger);
   });
 
   it('still fills a gap-up that stays under the ceiling', () => {

@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "frozenAt": "2026-09-07T10:28:00.939Z",
+  "holdout": {
+    "startDay": "2026-09-08",
+    "endDay": "2027-03-08"
+  },
+  "config": {
+    "initialCashGbp": 222.27,
+    "riskProfile": "SMALL_ACCOUNT",
+    "executionCostBpsPerSide": 10,
+    "fxFeeBpsPerSide": 15,
+    "maxDecisionAgeDays": 4,
+    "maxFxAgeDays": 5,
+    "maxEntriesPerScan": 2
+  },
+  "sourceHashes": {
+    "scripts/portfolio-replay.ts": "d08a747070a1f50189b264b9ea575e89bcd16f5ddab507872852283526fc603e",
+    "scripts/backtest-portfolio.ts": "bf30ca8f0a7103795a0d0e64df05c4a99effdf8f29f27034a21ea0d829e7ea23",
+    "scripts/backtest-exit-rules.ts": "a598eaabefd575a124a7da72cfb6cecbaa42c3507c96d771418eced7306a5c94",
+    "scripts/capture-portfolio-replay.ts": "41390d8bbefcf9d054741c2ba69f49f51c7fedc0b9b073d4df969c30c65e7c54",
+    "package.json": "bbd93d13a843c4a6ab511ef01210a478e5e106d888cac3e9d1b5b89dd2b69048",
+    "src/types/index.ts": "50920e930cf368a7c4b10981280746ccd2573ba73a486811940aa71de0f0ffe7",
+    "src/lib/position-sizer.ts": "d5472a50671636d63a68a8303885229ece528c1d4bdfdc5dbcbeeb02e8ed4866",
+    "src/lib/risk-gates.ts": "7ec8bff1a3f453a39ab03048a00250b6244297d8ce00873f5817376da769fccd",
+    "src/lib/stop-manager.ts": "201cb841cd83f2b5cdc1218d167959829de4b8fcf021a4237d8d37a892e8eaa4",
+    "src/lib/market-data.ts": "11ee1d97a648fff0abcef2a9770c7cbab7654c4099f72640a49c98a18416e764",
+    "src/lib/scan-engine.ts": "4293d8df009b5d10d4f426c82b20009424eb3d7366a1a4e9e58463bc48dece04",
+    "src/lib/candidate-grade.ts": "d1c45c26bbe46165ad683685c5758a6639ea514e5a52871db95bc5739bf7bdcb",
+    "src/lib/dual-score.ts": "f4e8a65ad27016e83352492f82fd02e0f4850606737c456d7eac851769ba8cf0",
+    "src/lib/regime-detector.ts": "c739b0c1e4143dc5bb8216221c697d1799ed1cfe25414d7b3aab3bf6c15c2c8d",
+    "src/lib/entry-quality-engine.ts": "7fa23ce0eae9d9fc15879037ef9eba3fcb832ce6270000289e62e5e1f1123f74",
+    "src/cron/auto-trade.ts": "817a38415d082a03f29119e0073f45c0085d623ca7bc806fce5fefcbffa2c683"
+  },
+  "fingerprint": "f06ba23a60a5642aea4189954ba823109021fe40a12c04122e3b67534c5e58e3"
+}
