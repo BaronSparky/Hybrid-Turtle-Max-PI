@@ -5,6 +5,7 @@ import Navbar from '@/components/shared/Navbar';
 import EquityCurveChart from '@/components/dashboard/EquityCurveChart';
 import TradeHistoryChart from '@/components/dashboard/TradeHistoryChart';
 import RegimeHistoryChart from '@/components/dashboard/RegimeHistoryChart';
+import ExitStudy from '@/components/dashboard/ExitStudy';
 import { apiRequest } from '@/lib/api-client';
 import { cn } from '@/lib/utils';
 import { BarChart3, TrendingUp, Award, Loader2, Download } from 'lucide-react';
@@ -110,6 +111,8 @@ export default function PerformancePage() {
             )}
           </div>
         ) : null}
+
+        <ExitStudy />
 
         {/* Charts */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

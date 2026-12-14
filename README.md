@@ -319,6 +319,42 @@ Delete `prisma/dev.db` and run `install.bat` again.
 
 This is a private project. For AI agents contributing to the codebase, see [CLAUDE.md](CLAUDE.md) for architecture, risk rules, and coding standards.
 
+## Local exit and opportunity research
+
+From the repository root in PowerShell 7, using the configured `pi` SSH alias:
+
+```powershell
+$data = Get-Content -Raw .\scripts\export-exit-study.py | ssh -o BatchMode=yes pi python3 -
+if ($LASTEXITCODE -ne 0 -or !$data) { throw 'Research export failed' }
+New-Item -ItemType Directory -Force .\prisma\cache | Out-Null
+$data | Set-Content -Encoding utf8 .\prisma\cache\exit-study.json
+```
+
+Open **Performance > Exit and opportunity research** on the local dashboard and
+select `prisma\cache\exit-study.json`. Refresh by repeating the export and selecting
+the new file. Keep the ignored export private. The Pi runs a read-only SQLite
+transaction; there is no deployment, scheduled collection, broker call or upload.
+The panel is independent of the local scoreboard and uses the last 90 calendar
+days ending at the latest US snapshot, plus open positions and their earlier closes.
+The study counts early-close days as US trading sessions for both exit simulations
+and forward returns. It skips weekends and full market closures.
+
+Each experiment can only shorten an actual US invest trade. A signal at a recorded
+close exits at the following close unless the actual exit came first. Daily closes
+cannot reconstruct intraday stops, gaps or fills. The lock ratchets at 1/1.5/2/3R
+to 0/0.5/1/2R and then trails by three ATR. The failure test requires a fifth close
+below the trigger, no close at +0.5R or better and a fall in RS, relative volume or
+ADX from close one. Compare only paired rows, not open marks. No incremental
+costs or reinvestment. Stop slip compares the recorded final stop with the fill,
+not a broker order audit. Missing prices and incomplete histories limit coverage.
+
+Retained graded slates supply one observation per US ticker and UTC day (eligible
+overrides blocked; same-day entries are separated). Only a subset is retained.
+Nightly READY rows are an independent proxy, including when regime checks skipped
+ranking. Forward returns use the next close as base and exact US sessions 5/10/20
+later. Missing endpoints stay blank. These are overlapping price observations,
+not simulated fills, independent samples, or evidence that removing a gate helps.
+
 ## License
 
 This software is **private and proprietary**. It is not open-source and may not be redistributed, modified, or used without permission from the author(s).
