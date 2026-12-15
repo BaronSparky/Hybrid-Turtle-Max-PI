@@ -438,6 +438,7 @@ export interface TechnicalData {
   atrPercent: number;
   twentyDayHigh: number;
   priorTwentyDayHigh?: number;
+  shadowHistory?: { asOf: string; baseDay: string; baseClose: number };
   efficiency: number;
   relativeStrength: number;
   volumeRatio: number;

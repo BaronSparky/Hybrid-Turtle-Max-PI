@@ -11,6 +11,113 @@ wrong without it.
 
 ---
 
+## 2026-12-15 - Phase 6 decision-time shadow built locally, not activated
+
+The user approved logging-only changes to the protected auto-trade path.
+[Protocol and report](../README.md#phase-6-prospective-entry-shadow-2026-12-15-v1)
+and [sacred-file audit](SACRED_FILE_CHANGES.md). Freeze rank, ATR% and
+20-session momentum picks after live revalidation and deferrals. No new orders,
+scanner, broker requests, migration, service or task. The dated shadow is
+separate from the old portfolio replay. Do not backfill or silently refresh
+that protocol's source hashes.
+
+Primary observation: 20-provider-session decision-quote marks in planned risk
+units net of 50 bps; 5/10-session diagnostics. Use only matched opportunities
+with a choice of names. The final heartbeat is the report source; the earlier
+structured log is an independent check, not a second observation.
+
+Verified locally with mocked trading and end-to-end synthetic SQLite evidence,
+including unchanged buy/stop calls, missing and delayed marks, shortened
+sessions, duplicate rejection, source separation and unchanged DB hash.
+Typecheck, scoped lint and production build passed. Suite 2059/2060, only
+the known fetch-retry timeout. No Pi access, broker action or deployment.
+After separate release approval, verify a natural session and first completed
+nightly anchors before assuming the monitor is collecting useful evidence.
+
+---
+
+## 2026-12-15 - Phase 5 entry quality and trade selection
+
+Keep the current ranking. None of the three fixed alternatives beat the
+scanner in both periods. This was an [offline comparison](../README.md#phase-5-entry-quality-and-trade-selection)
+only, not a change to live trading or a prospective monitoring deployment.
+
+Using the same September snapshot and holdout boundary as Phase 4, generate
+signals without requiring future stock returns. This yields 19,661 structural
+signals rather than 19,190. Require aligned US history and a known stock sleeve,
+the 0.8 ATR extension limit, default gap guard, three-day bullish SPY proxy,
+reconstructed signal-close score gates, 20-close RS at least level with SPY
+and no median ATR spike. Do not infer CORE for unmapped stocks when ranking.
+Exclude 629 otherwise screened signals spanning the 2025 split and 660 without
+the full SPY window. Of 7,536 remaining candidates, 7,421 were compared over
+561 days; 57 days had fewer than three names and two had incomplete outcomes.
+
+Mean net R per selection slot at 50 bps, counting missed fills as zero:
+
+| Method | Before 2025 (322 days) | 2025+ (239 days) | Later fills / 478 | Later advantage vs scanner without best day |
+|---|---:|---:|---:|---:|
+| Same-day average | +0.0593 | +0.0792 | n/a | -0.0001 |
+| Scanner rank | +0.2296 | +0.0692 | 386 | 0 |
+| Highest ATR% | +0.0474 | +0.1325 | 386 | +0.0267 |
+| Greatest extension within guards | +0.0359 | -0.0082 | 419 | -0.1019 |
+| Strongest 20-session gain | +0.1663 | +0.1226 | 384 | +0.0168 |
+
+Both ATR% and momentum selected ERAS on 12 December 2025 (+16.486R modelled)
+instead of HRMY (-1.055R). Removing that day cuts their later advantages from
++0.0633R and +0.0534R to the figures above. At both 0 and 100 bps the scanner
+still led before 2025 and ATR% led later. Do not tune on these inspected dates.
+
+This uses structural triggers and reconstructed nightly scores, assumes SPY
+alignment for missing VWRL, and lacks historical intraday quotes, earnings,
+cooldowns, broker slippage adjustments and account risk/position constraints.
+Overlapping trades, current universe membership and missing histories limit
+interpretation. These are not actual A-grade shortlists or portfolio returns.
+The next useful check is a separately dated, prospective shadow comparison
+against real eligible shortlists, with no order changes.
+
+Verified: 110 focused tests, typecheck, scoped ESLint, three full friction runs,
+later-period cross-check with the original LIVE simulator, and Phase 4 parity.
+
+---
+
+## 2026-12-14 - Phase 4 historical exit comparison
+
+Keep the current exits. The failed-breakout benefit on seven recent completed
+positions did not generalise to the broader historical sample. No execution,
+broker, database schema, scheduled task, deployment or frozen protocol change.
+
+[Reproduction and metric definitions](../README.md#phase-4-historical-exit-comparison).
+The September research DB (SHA-256
+`22b537fbc0a87e03a9f67385be1aace314d61cb091498ff801a1811420cd6a13`)
+had 1,258 SPY sessions through 21 August 2026. The historical runner excludes
+bars on or after 8 September 2026 at query time. The 2025+ data within this
+snapshot had already been inspected; this is not fresh holdout evidence.
+
+Of 19,190 structural signals, 12,443 were paired. First applicable exclusions:
+1,906 dotted symbols (US universe proxy), 761 incomplete windows, 346 invalid
+OHLC or volume windows and 3,734 opens outside the trigger/chase bounds.
+Require exact SPY session alignment, up to 399 prior bars including the signal
+and 61 forward bars. Rebuild RS, volume ratio and ADX as of closes one and five.
+Replay LIVE protection first; overlays can only shorten a trade. All paired
+LIVE outcomes matched the existing simulator.
+
+| Rule | Mean R, 50 bps | Max drawdown R | Capture | LIVE winners cut / hurt / lost | Mean R, 100 bps |
+|---|---:|---:|---:|---:|---:|
+| LIVE | +0.0917 | 991.91 | 64.65% | 0 / 0 / 0 | +0.0269 |
+| Progressive lock | +0.0715 | 976.11 | 58.36% | 772 / 626 / 311 | +0.0067 |
+| Failed breakout | +0.0710 | 812.37 | 52.50% | 825 / 819 / 748 | +0.0062 |
+| Both | +0.0539 | 836.10 | 47.14% | 1,467 / 1,339 / 1,007 | -0.0109 |
+
+Drawdown, capture and winner counts above use 50 bps. The 4,011-signal
+research combo also favoured LIVE (+0.1587R vs +0.1447R, +0.1265R and
++0.1168R). Drawdown sums concurrent one-R signals without position or cash
+limits. Results are price-only, exclude dividends and currency revaluation,
+and are subject to universe selection, overlap and complete-window bias.
+They do not predict account performance. Verified both full historical runs,
+74 focused tests, repository typecheck, scoped ESLint and dashboard replay parity.
+
+---
+
 ## 2026-09-24 - RS fixes deployed, all prior work committed and pushed
 
 User asked to deploy, commit and push. This supersedes the "not deployed" and

@@ -20,7 +20,7 @@ const snapshot = z.object({
     rank: optional, regime: z.string().nullable(),
   })),
 });
-type Bar = z.infer<typeof bar>;
+export type StudyBar = z.infer<typeof bar>;
 type Trade = z.infer<typeof trade>;
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
@@ -29,22 +29,16 @@ export function mean(values: (number | null)[]) {
   return valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : null;
 }
 
-function review(t: Trade, bars: Bar[], complete: boolean) {
+export function exitSignals(t: Pick<Trade, 'entry' | 'risk' | 'trigger'>, bars: StudyBar[]) {
   const returns = bars.map(b => (b[2] - t.entry) / t.risk);
-  const peak = Math.max(0, ...returns);
-  const first = returns.findIndex(r => r >= 1);
-  const closed = t.finish !== null;
-  const actual = closed ? t.actual : null;
-  const comparable = complete && bars.length > 0 && actual !== null;
   let floor = -Infinity;
-  let locked: number | null = null;
-  let failed: number | null = null;
+  let lockExit: number | null = null;
   let failure: string | null = null;
   for (let i = 0; i < bars.length; i++) {
     const [, , price, atr, rs, volume, adx] = bars[i];
     const r = returns[i];
     // A close can raise tomorrow's floor, never guarantee a fill at that floor.
-    if (r <= floor && locked === null) locked = returns[i + 1] ?? actual;
+    if (r <= floor && lockExit === null) lockExit = i + 1;
     if (r >= 1) floor = Math.max(floor, r >= 3 ? 2 : r >= 2 ? 1 : r >= 1.5 ? 0.5 : 0);
     if (floor >= 2 && atr !== null && atr > 0) {
       floor = Math.max(floor, r - ATR_TRAILING_MULTIPLIER * atr / t.risk);
@@ -54,12 +48,20 @@ function review(t: Trade, bars: Bar[], complete: boolean) {
         const base = bars[0][4 + j];
         return value !== null && typeof base === 'number' && value < base ? [['RS', 'volume', 'ADX'][j]] : [];
       });
-      if (weakening.length) {
-        failure = weakening.join(', ');
-        failed = returns[i + 1] ?? actual;
-      }
+      if (weakening.length) failure = weakening.join(', ');
     }
   }
+  return { returns, lockExit, earlyExit: failure ? 5 : null, failure };
+}
+
+function review(t: Trade, bars: StudyBar[], complete: boolean) {
+  const { returns, lockExit, earlyExit, failure } = exitSignals(t, bars);
+  const peak = Math.max(0, ...returns);
+  const first = returns.findIndex(r => r >= 1);
+  const closed = t.finish !== null;
+  const actual = closed ? t.actual : null;
+  const comparable = complete && bars.length > 0 && actual !== null;
+  const exitR = (index: number | null) => index === null ? actual : returns[index] ?? actual;
   const canFail = comparable && t.trigger !== null && (bars.length < 5 ||
     [bars[0], bars[4]].every(b => b.slice(4).every(v => v !== null)));
   return {
@@ -68,7 +70,7 @@ function review(t: Trade, bars: Bar[], complete: boolean) {
     capture: actual !== null && actual > 0 && peak > 0 ? actual / peak * 100 : null,
     time: first < 0 ? null : first + 1, complete, failure: canFail ? failure : null,
     slip: t.reason === 'STOP_HIT' && t.fill !== null && t.stop !== null ? (t.fill - t.stop) / t.risk : null,
-    lock: comparable ? locked ?? actual : null, early: canFail ? failed ?? actual : null,
+    lock: comparable ? exitR(lockExit) : null, early: canFail ? exitR(earlyExit) : null,
   };
 }
 

@@ -341,6 +341,8 @@ export async function syncSnapshot(
           // ── Build raw JSON (all key-value pairs) ──
           const rawJson = JSON.stringify({
             ticker: stock.ticker,
+            // Match future marks to actual provider sessions, not the number of sync jobs.
+            shadowDates: [daily[0].date, daily[5].date, daily[10].date, daily[20].date],
             name: stock.name,
             sleeve: stock.sleeve,
             close, atr14, atrPct, adx14: adx, plusDI, minusDI,

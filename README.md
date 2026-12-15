@@ -355,6 +355,111 @@ ranking. Forward returns use the next close as base and exact US sessions 5/10/2
 later. Missing endpoints stay blank. These are overlapping price observations,
 not simulated fills, independent samples, or evidence that removing a gate helps.
 
+### Phase 4: historical exit comparison
+
+Run locally from the repository root with the [historical research snapshot](docs/BACKTEST-CORRECTIONS-2026-09-07.md)
+at `prisma\cache\research-backtest-2026-09-07.db` (not the dashboard JSON):
+
+```powershell
+node --import tsx .\scripts\backtest-exit-study.ts
+node --import tsx .\scripts\backtest-exit-study.ts --cost-bps=100
+```
+
+The [runner](scripts/backtest-exit-study.ts) uses a disposable copy, not the
+application database. Stock and SPY queries stop before the [reserved evaluation
+window](docs/research/portfolio-replay-protocol-2026-09-07.json). It reports
+coverage and compares the same next-open fills across LIVE stops, the progressive
+lock, the failed-breakout exit and both together. The default cost is 50 basis
+points of entry price per round trip. A resting stop takes precedence over a
+pending next-close exit, including on a gap. The 60th close ends the experiment,
+not the live trade. Every LIVE result is checked against the existing simulator.
+
+`meanR` is net risk units per signal; `deltaR` is the paired difference from
+LIVE. `maxDrawdownR` marks all overlapping signals daily at one risk unit each,
+charging half the cost at each end. It is **not account drawdown**. `capturePct`
+divides the strategy's total net R on LIVE winners by the sum of those trades'
+best gross LIVE marks. `cutWinners` counts LIVE winners exited earlier;
+`winnersHurt` counts those earning less and `winsLost` those no longer profitable.
+The research combo is a subset of the broader sample, not the live shortlist.
+See the [Phase 4 results](docs/WORK_LOG.md#2026-12-14---phase-4-historical-exit-comparison).
+
+### Phase 5: entry quality and trade selection
+
+Run the [entry study](scripts/backtest-entry-quality.ts) from the repository root
+using the same historical snapshot as Phase 4. No dashboard, broker or Pi is needed.
+
+```powershell
+node --import tsx .\scripts\backtest-entry-quality.ts
+node --import tsx .\scripts\backtest-entry-quality.ts --cost-bps=0
+node --import tsx .\scripts\backtest-entry-quality.ts --cost-bps=100
+```
+
+On days with at least three candidates, pick two by the scanner's `rankScore`
+or by highest ATR as a percentage of price, extension above trigger in ATR units,
+or prior 20-session price gain. Break ties by scanner rank then ticker. The `all`
+row is the same-day average across candidates, not another two-name portfolio.
+Each rule selects **before** observing next-open fills. An open outside the
+trigger-to-1.2-ATR bounds earns 0R without replacement. Missing data removes
+the whole comparison day instead. The LIVE stop model and 60-bar horizon are fixed.
+
+`perSlotR` averages each day's net R per selection, including unfilled slots;
+`perFillR` averages filled trades only. `vsRankR` is the paired difference per
+slot from the scanner; `vsRankExBestR` removes the single day most favourable
+to that difference. `betterDays` and `worseDays` exclude ties. Costs default
+to 50 bps round trip. The later period was previously inspected, not a new
+holdout. See the [results and limits](docs/WORK_LOG.md#2026-12-15---phase-5-entry-quality-and-trade-selection).
+
+### Phase 6: prospective entry shadow (2026-12-15 v1)
+
+Logging only. Collection starts with the first eligible run of the **deployed**
+code, not with a historical backfill. No new job, setting, migration or order
+is required. In each UK or US entry session, after quote validation and earnings
+deferrals but before sizing/submission, freeze the following selections from
+the same ordered shortlist:
+
+- `rank`: take the existing execution order.
+- `volatility`: highest scan ATR as a percentage of price.
+- `momentum`: strongest price gain from 20 daily bars earlier to the latest
+  scan bar (which may still be forming). Alternative ties use rank then ticker.
+
+Each takes up to two names, bounded by the session attempt cap and free
+non-hedge positions. The existing structured pre-execution log and final
+`AUTO_TRADE` heartbeat carry the same `entryShadow` record. Selections are
+not fills: later checks, risk rejections and failed orders never replace
+a pick. Scan-only or gated runs do not generate picks. `NO_ELIGIBLE`,
+`NO_CAPACITY`, `INCOMPLETE` and `CAPTURE_FAILED` are not measured trades.
+
+After installation, from the project root on the host with the relevant
+database, run the [read-only report](scripts/report-entry-shadow.py) on demand
+with Python 3.9+ (SQLite JSON support and Europe/London timezone data):
+
+```powershell
+python .\scripts\report-entry-shadow.py --database .\prisma\dev.db
+```
+
+On the Pi use `python3` and the Pi's project paths. Keep the output private.
+`NO_CAPTURE` means no matching heartbeat evidence, **not** zero opportunities.
+Check the first natural session against the pre-execution log by session ID.
+The report never infers picks for historical, missing or interrupted sessions.
+
+Primary comparison: `paired` at `sessionsForward: 20`, `vsRankR` per alternative.
+Five and ten sessions are diagnostics. Each selection is marked from the
+revalidated decision quote to the first completed nightly sync at or after
+21:00 London time with the correct provider bar date and exact 5/10/20-bar
+lookback to the decision day. This counts shortened sessions without counting
+weekends, repeat syncs or missed syncs as trading days. Provider history gaps
+or revisions can still affect marks. `PENDING` means not yet observed;
+`MISSING` means a later anchor has passed the required one. Neither is zero.
+
+Gross `returnPct` is in native prices. `netR` is the price move less 50 bps
+of the reference price, divided by the planned trigger-to-stop distance.
+These are fixed-horizon marks, **not** stop simulations, broker P&L or portfolio
+returns. Average picks within a session, then weight sessions equally. Compare
+only sessions with more eligible candidates than slots, complete source hashes
+and every selected mark, separately by source digest. Tied selections count;
+multiple sessions and overlapping holdings are not independent evidence.
+No result automatically changes live ranking.
+
 ## License
 
 This software is **private and proprietary**. It is not open-source and may not be redistributed, modified, or used without permission from the author(s).

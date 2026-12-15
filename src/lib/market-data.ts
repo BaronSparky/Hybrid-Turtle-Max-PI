@@ -664,6 +664,7 @@ export async function getTechnicalData(ticker: string): Promise<TechnicalData | 
 
   return {
     currentPrice: closes[0],
+    shadowHistory: { asOf: dailyData[0].date, baseDay: dailyData[20].date, baseClose: closes[20] },
     ma200,
     ema20,
     adx,

@@ -45,6 +45,40 @@ describe('generateSignals historical inputs', () => {
       expect(signal.forward[0].close).toBe(signal.close + 1);
     }
   });
+
+  it('bounds both price queries before the holdout, including long history and forward windows', async () => {
+    const before = new Date('2026-09-08');
+    const rows = Array.from({ length: 350 }, (_, index) => {
+      const close = 100 + index;
+      return {
+        date: new Date(before.getTime() + (index - 300) * 86400000),
+        open: close, high: close + 0.1, low: close - 0.1, close, volume: 1000,
+      };
+    });
+    dailyBars.mockImplementation(async ({ where }: { where: { instrumentId: string; date: { lt: Date } } }) => {
+      const allowed = rows.filter(row => row.date < where.date.lt);
+      return where.instrumentId === 'spy' ? allowed : allowed.reverse();
+    });
+    const signals = await generateSignals({ before, captureHistory: 399, captureForward: 61 });
+    expect(signals.length).toBeGreaterThan(0);
+    for (const s of signals) {
+      expect(s.history!.length).toBeGreaterThan(200);
+      expect(s.history!.at(-1)?.date).toEqual(s.date);
+      expect(s.forward.at(-1)?.date).toEqual(rows[299].date);
+    }
+  });
+
+  it('keeps the latest signal in the entry shortlist even without any future stock bars', async () => {
+    const rows = Array.from({ length: 260 }, (_, i) => ({
+      date: new Date(Date.UTC(2024, 0, i + 1)), open: 100 + i, high: 100.1 + i,
+      low: 99.9 + i, close: 100 + i, volume: 1000,
+    }));
+    dailyBars.mockImplementation(async ({ where }: { where: { instrumentId: string } }) => (
+      where.instrumentId === 'spy' ? rows : [...rows].reverse()
+    ));
+    const signals = await generateSignals({ horizon: 0, captureForward: 61 });
+    expect(signals[0]).toMatchObject({ date: rows[259].date, forward: [], sleeveInferred: false });
+  });
 });
 
 describe('byDayStats — clustering correction', () => {

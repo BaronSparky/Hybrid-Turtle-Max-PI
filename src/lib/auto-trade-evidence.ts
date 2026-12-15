@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import type { ScanCandidate } from '@/types';
 import type { CandidateClassification } from './candidate-grade';
 import type { CandidateScores } from './score-lookup';
+import type { captureEntryShadow } from './entry-shadow';
 
 const MAX_ELIGIBLE_DETAILS = 100;
 const MAX_NEAR_DETAILS = 20;
@@ -10,6 +11,9 @@ const MAX_EVIDENCE_BYTES = 128 * 1024;
 const SOURCE_FILES = [
   'src/cron/auto-trade.ts',
   'src/lib/auto-trade-evidence.ts',
+  'src/lib/entry-shadow.ts',
+  'src/lib/market-data.ts',
+  'src/lib/snapshot-sync.ts',
   'src/types/index.ts',
   'src/lib/scan-engine.ts',
   'src/lib/regime-detector.ts',
@@ -106,6 +110,7 @@ export function buildDecisionSlate(
 
 export interface AutoTradeEvidence {
   schemaVersion: 1;
+  entryShadow?: ReturnType<typeof captureEntryShadow>;
   sessionId: string;
   startedAt: string;
   stage: string;
@@ -149,7 +154,10 @@ export function createAutoTradeEvidence(
 
 export function serializeDecisionEvidence(summary: Record<string, unknown>, evidence: AutoTradeEvidence): string {
   try {
-    const captured = { ...evidence, recordedAt: new Date().toISOString() };
+    // Keep the bounded shadow picks outside the original decision-evidence byte budget.
+    const { entryShadow, ...decision } = evidence;
+    if (entryShadow) summary = { ...summary, entryShadow };
+    const captured = { ...decision, recordedAt: new Date().toISOString() };
     const serialized = JSON.stringify(captured);
     if (Buffer.byteLength(serialized, 'utf8') <= MAX_EVIDENCE_BYTES) {
       return JSON.stringify({ ...summary, decisionEvidence: captured });

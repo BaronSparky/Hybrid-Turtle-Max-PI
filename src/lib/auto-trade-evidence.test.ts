@@ -7,6 +7,7 @@ import {
   serializeDecisionEvidence,
 } from './auto-trade-evidence';
 import { classifyCandidate } from './candidate-grade';
+import { captureEntryShadow } from './entry-shadow';
 import type { ScanCandidate } from '@/types';
 
 function makeCandidate(overrides: Partial<ScanCandidate> = {}): ScanCandidate {
@@ -28,6 +29,41 @@ function makeCandidate(overrides: Partial<ScanCandidate> = {}): ScanCandidate {
 }
 
 const scores = { ncs: 80, bqs: 75, fws: 10, scoredAt: new Date('2026-09-11T20:40:00Z') };
+
+describe('entry shadow evidence', () => {
+  const at = new Date('2026-12-16T15:00:00Z');
+  const quotes = new Map(['ABC', 'XYZ'].map(t => [t, { price: 101, at }]));
+  const rows = ['XYZ', 'ABC'].map(ticker => makeCandidate({
+    ticker, technicals: {
+      ...makeCandidate().technicals, shadowHistory: { asOf: '2026-12-16', baseDay: '2026-11-17', baseClose: 100 },
+    },
+  }));
+
+  it('keeps the actual order, caps slots and breaks alternative ties without mutating the slate', () => {
+    const before = structuredClone(rows);
+    for (const [cap, free] of [[1, 4], [2, 1]]) {
+      expect(captureEntryShadow(rows, quotes, cap, free, at)).toMatchObject({
+        slots: 1, picks: { rank: ['XYZ'], volatility: ['ABC'], momentum: ['ABC'] },
+      });
+    }
+    expect(captureEntryShadow(rows, quotes, 2, 0, at).status).toBe('NO_CAPACITY');
+    expect(rows).toEqual(before);
+  });
+
+  it('refuses to select a substitute for an unknown or duplicate candidate', () => {
+    expect(captureEntryShadow(rows, new Map(), 2, 2, at).status).toBe('INCOMPLETE');
+    expect(captureEntryShadow([rows[0], rows[0]], quotes, 2, 2, at).status).toBe('INCOMPLETE');
+    expect(captureEntryShadow([makeCandidate({ ticker: 'ABC' })], quotes, 2, 2, at).status).toBe('INCOMPLETE');
+  });
+
+  it('retains bounded shadow picks separately when the full slate exceeds the existing byte limit', () => {
+    const evidence = createAutoTradeEvidence({ excess: 'x'.repeat(140_000) }, () => 'source');
+    evidence.entryShadow = captureEntryShadow(rows, quotes, 2, 1, at);
+    const saved = JSON.parse(serializeDecisionEvidence({ executed: 1 }, evidence));
+    expect(saved.entryShadow).toEqual(evidence.entryShadow);
+    expect(saved.decisionEvidence.captureError).toBe('PAYLOAD_LIMIT_EXCEEDED');
+  });
+});
 
 function grade(candidate: ScanCandidate) {
   return { ...candidate, classification: classifyCandidate(candidate, {

@@ -69,6 +69,7 @@ export type Bar = { date: Date; open: number; high: number; low: number; close: 
 export interface Signal {
   symbol: string;
   sleeve: string;
+  sleeveInferred?: boolean;
   date: Date;
   close: number;
   atrPercent: number;
@@ -147,20 +148,23 @@ export async function generateSignals(opts: {
   /** Capture up to this many chronological bars after each signal, for exit
    *  simulation. 0 keeps memory down when only entry stats are needed. */
   captureForward?: number;
-} = {}): Promise<Signal[]> {
+  captureHistory?: number;
+  before?: Date;
+} = {}, db = prisma): Promise<Signal[]> {
   const horizon = opts.horizon ?? HORIZON;
   const win = opts.window ?? WINDOW;
   const limit = opts.limit ?? Number.MAX_SAFE_INTEGER;
   const capture = opts.captureForward ?? 0;
+  const date = opts.before ? { lt: opts.before } : undefined;
 
   // Dynamic so the pre-cache suppression above takes effect first.
   const { calculateMA, calculateATR, calculateADX, getPriorNDayHigh, calculate20DayHigh } =
     await import('../src/lib/market-data');
 
-  const spyInst = await prisma.instrument.findUnique({ where: { symbol: 'SPY' }, select: { id: true } });
+  const spyInst = await db.instrument.findUnique({ where: { symbol: 'SPY' }, select: { id: true } });
   if (!spyInst) throw new Error('SPY instrument missing — run seed-instruments-from-stocks.ts');
-  const spyRows = await prisma.dailyBar.findMany({
-    where: { instrumentId: spyInst.id },
+  const spyRows = await db.dailyBar.findMany({
+    where: { instrumentId: spyInst.id, date },
     orderBy: { date: 'asc' },
     select: { date: true, close: true, adjustedClose: true },
   });
@@ -189,12 +193,12 @@ export async function generateSignals(opts: {
     return spyAsc[idx].close > ma * 1.02;
   }
 
-  const instruments = await prisma.instrument.findMany({
+  const instruments = await db.instrument.findMany({
     where: { symbol: { not: 'SPY' } },
     select: { id: true, symbol: true },
     orderBy: { symbol: 'asc' },
   });
-  const stocks = await prisma.stock.findMany({ select: { ticker: true, sleeve: true } });
+  const stocks = await db.stock.findMany({ select: { ticker: true, sleeve: true } });
   const sleeveByTicker = new Map(stocks.map((s) => [s.ticker, s.sleeve]));
 
   const targets = instruments.slice(0, limit);
@@ -207,8 +211,8 @@ export async function generateSignals(opts: {
     processed++;
     if (processed % 200 === 0) process.stdout.write(`  ...${processed}/${targets.length} (${signals.length} signals)\n`);
 
-    const rows = await prisma.dailyBar.findMany({
-      where: { instrumentId: inst.id },
+    const rows = await db.dailyBar.findMany({
+      where: { instrumentId: inst.id, date },
       orderBy: { date: 'desc' },
       select: { date: true, open: true, high: true, low: true, close: true, adjustedClose: true, volume: true },
     });
@@ -224,7 +228,8 @@ export async function generateSignals(opts: {
       volume: Number(r.volume),
     }));
 
-    const sleeve = sleeveByTicker.get(inst.symbol) ?? 'CORE';
+    const mappedSleeve = sleeveByTicker.get(inst.symbol);
+    const sleeve = mappedSleeve ?? 'CORE';
     const atrCap = sleeve === 'HIGH_RISK' ? ATR_VOLATILITY_CAP_HIGH_RISK : ATR_VOLATILITY_CAP_ALL;
 
     for (let i = horizon; i + MIN_HISTORY < bars.length; i++) {
@@ -276,10 +281,11 @@ export async function generateSignals(opts: {
       }
 
       signals.push({
-        symbol: inst.symbol, sleeve, date: asOf[0].date, close: price, atrPercent, atr, trigger,
+        symbol: inst.symbol, sleeve, sleeveInferred: mappedSleeve == null,
+        date: asOf[0].date, close: price, atrPercent, atr, trigger,
         extensionAtr, runup20, fwdExcess: fwd - spyFwd,
         spyAboveMa200: spyRegimeBullish(t), forward,
-        history: capture > 0 ? asOf.slice(0, 14).reverse() : [],
+        history: capture > 0 ? asOf.slice(0, opts.captureHistory ?? 14).reverse() : [],
       });
     }
   }

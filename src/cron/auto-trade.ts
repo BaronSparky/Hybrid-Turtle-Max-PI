@@ -66,6 +66,7 @@ import {
   type AutoTradeEvidence,
 } from '@/lib/auto-trade-evidence';
 import { NO_CHASE_ATR_BOUND } from '@/lib/entry-quality-engine';
+import { captureEntryShadow } from '@/lib/entry-shadow';
 import { RISK_PROFILES, getProfileCaps, type RiskProfileType, type Sleeve, type MarketRegime, OPERATING_MODES, type OperatingMode } from '@/types';
 import { decryptField } from '@/lib/crypto';
 import { isTodayMarketHoliday, isEarlyCloseDay } from '@/lib/market-holidays';
@@ -1558,6 +1559,14 @@ async function runAutoTradeSession(
   }
   evidence.context.earningsDeferredTickers = [...earningsDeferredTickers];
   evidence.context.executionOrder = readyCandidates.map(candidate => candidate.ticker);
+  try {
+    evidence.entryShadow = captureEntryShadow(
+      readyCandidates, decisionPriceByTicker, MAX_TRADES_PER_SESSION, maxPositions - openPositionsExHedge,
+    );
+  } catch (error) {
+    evidence.context.entryShadowCaptureFailed = true;
+    console.warn('Entry shadow capture failed', { sessionId: evidence.sessionId, error: String(error) });
+  }
 
   const tradeResults: TradeResult[] = [];
   const skipped: Array<{ ticker: string; reason: string }> = [...liveRevalidationSkipped];

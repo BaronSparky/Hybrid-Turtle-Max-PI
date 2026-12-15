@@ -29,6 +29,35 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-12-15 - pending - Phase 6 logging-only prospective entry shadow
+
+- Approval: user selected decision-time capture and explicitly approved a
+  logging-only edit to the protected auto-trade path. No deployment authorised.
+- Files: `src/cron/auto-trade.ts` (sacred), `src/lib/auto-trade-evidence.ts`,
+  `src/lib/entry-shadow.ts`, `src/lib/market-data.ts`, `src/types/index.ts`,
+  `src/lib/snapshot-sync.ts`, `scripts/report-entry-shadow.py` and tests.
+- Why: the recorded ranked slate precedes live quote and earnings exclusions,
+  and cannot recover the exact 20-bar scan momentum later. Freeze up to two
+  names per ranking from the existing final list, quotes and scan bars before
+  any sizing or order attempt. Store only the selected union (at most six
+  records) alongside the original 128 KiB evidence budget. Capture errors
+  are explicit and non-blocking. Nightly raw JSON gains provider date anchors.
+- Behaviour preserved: no change to eligibility, execution order, prices,
+  attempt caps, sizing, risk gates, stops, session status or notifications.
+  No extra network request, database operation on the execution path, new
+  scheduler, migration or scoring input. The new report opens SQLite read-only.
+- Audit: the 7 September portfolio protocol already differed in stop-manager,
+  candidate-grade, dual-score and auto-trade before this work. The logging
+  changes also affect market-data and types fingerprints. No existing protocol
+  was edited or re-frozen. The shadow has its own dated identifier and groups
+  results by recorded source digest.
+- Tests: `src/cron/auto-trade.test.ts`, `src/lib/auto-trade-evidence.test.ts`
+  and `scripts/report-entry-shadow.test.ts` cover capture timing, exclusions,
+  ties, capacity, ordering, failure isolation, byte limits, price anchors and
+  paired observation completeness. Production build, typecheck and scoped
+  lint passed. Full suite 2059/2060; existing fetch-retry timeout only.
+- Author: GitHub Copilot, with explicit user approval.
+
 ### 2026-09-24 - d8d03fb, deployed - RS unit fixes installed on the Pi
 
 - Approval: user asked to deploy, commit and push.

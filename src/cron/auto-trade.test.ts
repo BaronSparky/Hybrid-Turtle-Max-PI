@@ -670,6 +670,7 @@ describe('auto-trade: recorded session flow', () => {
       passesAntiChase: true, shares: 0.5,
       technicals: {
         currentPrice: 100.4, ma200: 80, adx: 30, plusDI: 25, minusDI: 15, atr: 2,
+        shadowHistory: { asOf: '2026-09-14', baseDay: '2026-08-14', baseClose: 95 },
         atr20DayAgo: 2, atrSpiking: false, medianAtr14: 2, atrPercent: 2,
         twentyDayHigh: 99.8, efficiency: 50, relativeStrength: 60, volumeRatio: 1.2, failedBreakoutAt: null,
       },
@@ -851,6 +852,7 @@ describe('auto-trade: recorded session flow', () => {
       attempts: [],
     } });
     expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
+    expect(latestHeartbeat().entryShadow.status).toBe('NO_ELIGIBLE');
   });
 
   it('retains the candidate slate and explicit earnings deferral without submitting', async () => {
@@ -868,6 +870,7 @@ describe('auto-trade: recorded session flow', () => {
     await runSession('scan');
 
     expect(latestHeartbeat()).toMatchObject({ session: 'scan', decisionEvidence: { slate: { graded: false, eligibleOrder: [] } } });
+    expect(latestHeartbeat()).not.toHaveProperty('entryShadow');
     expect(harness.broker.placeLimitOrder).not.toHaveBeenCalled();
   });
 
@@ -916,6 +919,50 @@ describe('auto-trade: recorded session flow', () => {
     expect(harness.broker.placeLimitOrder).toHaveBeenCalledOnce();
     expect(latestHeartbeat().skipReasons).toContainEqual(expect.objectContaining({ ticker: 'BETA', reason: expect.stringContaining('Cluster Concentration') }));
     expect(latestHeartbeat().decisionEvidence.sizing[1].gateResults).toContainEqual(expect.objectContaining({ gate: 'Cluster Concentration', passed: false }));
+  });
+
+  it('freezes three independent rankings before submission, after quote and earnings exclusions', async () => {
+    vi.stubEnv('EARNINGS_DEFERRAL_DAYS', '3');
+    const choices = [
+      ['STALE', 100, 7, 60], ['DEFER', 99, 6, 65], ['ALPHA', 90, 2, 90],
+      ['BETA', 80, 4, 95], ['GAMMA', 70, 5, 80],
+    ] as const;
+    setCandidates(choices.map(([ticker, rankScore, atrPercent, baseClose]) => candidate(ticker, {
+      rankScore, technicals: {
+        ...candidate().technicals, atrPercent,
+        shadowHistory: { asOf: '2026-09-14', baseDay: '2026-08-14', baseClose },
+      },
+    })));
+    harness.prices.mockResolvedValue({ STALE: 99, DEFER: 100.5, ALPHA: 100.5, BETA: 100.6, GAMMA: 100.7 });
+    harness.news.mockResolvedValue([{ ticker: 'DEFER', earnings: { daysUntil: 1 } }]);
+    await runSession();
+    const { entryShadow, decisionEvidence } = latestHeartbeat();
+    expect(entryShadow).toMatchObject({
+      status: 'RECORDED', eligible: 3, slots: 2,
+      picks: { rank: ['ALPHA', 'BETA'], volatility: ['GAMMA', 'BETA'], momentum: ['GAMMA', 'ALPHA'] },
+    });
+    expect(entryShadow.inputs[2]).toMatchObject({ ticker: 'GAMMA', reference: 100.7 });
+    expect(entryShadow.inputs[2].runup20).toBeCloseTo(25.5);
+    const logIndex = harness.logger.info.mock.calls.findIndex(([message]) => message === 'Auto-trade decision slate');
+    expect(harness.logger.info.mock.calls[logIndex][1].entryShadow).toEqual(entryShadow);
+    expect(harness.logger.info.mock.invocationCallOrder[logIndex]).toBeLessThan(harness.broker.placeLimitOrder.mock.invocationCallOrder[0]);
+    expect(decisionEvidence.context.executionOrder).toEqual(['ALPHA', 'BETA', 'GAMMA']);
+    expect(harness.broker.placeLimitOrder.mock.calls.map(([request]) => request.ticker)).toEqual(['ALPHA_US_EQ', 'BETA_US_EQ']);
+    expect(harness.broker.placeStopOrder).toHaveBeenCalledTimes(2);
+    expect(harness.prices).toHaveBeenCalledOnce();
+  });
+
+  it('does not let a shadow input failure alter the order, stop, or session status', async () => {
+    const row = candidate();
+    Object.defineProperty(row.technicals, 'shadowHistory', { get() { throw new Error('Unavailable history'); } });
+    setCandidates([row]);
+    await runSession();
+    expect(latestHeartbeat()).toMatchObject({
+      executed: 1, failed: 0, unprotected: 0, decisionEvidence: { context: { entryShadowCaptureFailed: true } },
+    });
+    expect(harness.broker.placeLimitOrder).toHaveBeenCalledOnce();
+    expect(harness.broker.placeStopOrder).toHaveBeenCalledOnce();
+    expect(console.warn).toHaveBeenCalledWith('Entry shadow capture failed', expect.any(Object));
   });
 
   it('exposes trade-log failure without altering the protected filled position', async () => {
