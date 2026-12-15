@@ -11,6 +11,26 @@ wrong without it.
 
 ---
 
+## 2026-12-15 - Phase 6 monitoring installed on the Pi; natural acceptance pending
+
+Phases 4-6 committed and pushed as `8244236`. The user approved the monitoring
+deployment. Installed only the seven [audited runtime/report files](SACRED_FILE_CHANGES.md)
+at 15:06:49 GMT. The cron wrapper runs TypeScript sources directly. No restart,
+dashboard rebuild, schema/config update, schedule change or test order. The
+historical studies stay on the PC.
+
+243 focused tests passed. On the Pi the bundle and installed files matched the
+published Git blobs, helper smoke checks passed, and the initial read-only
+report returned `NO_CAPTURE`. This is not a real decision observation. The
+14:45 US session completed at 14:58:18 before installation, gated by BEARISH.
+Check the 17:00 US-mid session and the 21:30 nightly sync from retained records.
+Expect an `entryShadow` only if the job reached final candidate selection;
+gated or interrupted runs cannot validate picks. Compare natural evidence with
+the recorded release digest. Wait for genuinely new outcomes before drawing
+conclusions or considering ranking changes.
+
+---
+
 ## 2026-12-15 - Phase 6 decision-time shadow built locally, not activated
 
 The user approved logging-only changes to the protected auto-trade path.

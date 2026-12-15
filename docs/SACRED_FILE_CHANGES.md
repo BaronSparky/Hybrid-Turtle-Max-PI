@@ -29,6 +29,35 @@ Each entry uses this shape (newest at top of the History section):
 
 ## History
 
+### 2026-12-15 - 8244236 - Phase 6 monitoring deployed to standalone Pi jobs
+
+- Approval: user requested all recommended next steps, including deployment
+  of the approved monitoring changes. Installed 15:06:49 GMT while cron idle.
+- Files: `src/cron/auto-trade.ts` (sacred), `src/lib/auto-trade-evidence.ts`,
+  `src/lib/entry-shadow.ts`, `src/lib/market-data.ts`, `src/lib/snapshot-sync.ts`,
+  `src/types/index.ts` and `scripts/report-entry-shadow.py`. The standalone
+  jobs load source on the next invocation. The existing dashboard build
+  `d8FJvTcOPGu2spe2qmvGc` was not replaced.
+- Preflight: 243 focused tests, staged ESLint and typecheck passed. Of 702
+  runtime/config files compared with the last Pi release, only five offline
+  research scripts differed or were absent. None was overwritten. All five
+  existing deployment targets matched the parent commit; the helper and
+  report were absent. Deployed Git blob bytes with helper first, caller last.
+- Verification: Node 20 syntax checks and in-memory smoke with fetch forbidden;
+  7 installed hashes, 5 verified rollback copies, 23 other file hashes, .env
+  metadata, crontab, build ID, service PID and eight database state checks
+  unchanged, including positions, stops, settings and order/trade counts.
+  Heartbeat HTTP 200, cron active. No manual job, broker action or migration.
+  Expected 15-file decision digest:
+  `fddd4311af210bfee026e9f1d15727e4698f292ee8f9afbd1de40640db106e30`.
+  Natural session and nightly price-anchor acceptance pending.
+- Evidence: `/home/nigel/entry-shadow-release-20261215-8244236/` contains
+  manifest, baseline, installed record, package, staged files and source-before.
+  Rollback only while jobs are idle and after checking installed hashes:
+  restore the five original files atomically, caller first, then remove only
+  the newly added helper and report. Never restore the DB, .env or scheduler.
+- Author: GitHub Copilot, with user approval.
+
 ### 2026-12-15 - pending - Phase 6 logging-only prospective entry shadow
 
 - Approval: user selected decision-time capture and explicitly approved a
