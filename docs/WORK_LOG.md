@@ -11,6 +11,31 @@ wrong without it.
 
 ---
 
+## 2026-12-16 - Equity-aware sizing warnings and read-only stop verification (local)
+
+The user approved retiring downward drift correction. The new verifier never
+writes stops or orders, even with `ENABLE_DRIFT_AUTOCORRECT=true`. The separate
+protection and stop-raising steps are unchanged. Both nightly adapters verify
+the final book after possible pyramid fills, without requiring BROKER_ADAPTER
+or a stop adjustment. Compare account identity, holdings and one active GTC
+sell stop per instrument. Failed reads are not proof of missing orders. Review
+the heartbeat's `stopVerification` and the in-app notification, especially in
+trade-only Telegram mode. [Operator guide](../DASHBOARD-GUIDE.md#nightly-broker-protection).
+
+C3 now includes idle cash in its denominator and reports current GBP marks
+separately from recorded fill size. Only a unique taken entry and matching
+successful attempt with contemporaneous equity and Gate 6 limit establish
+entry compliance. Do not infer it from today's prices or a nearby snapshot.
+
+Local verification: disposable SQLite and mocked GETs reproduced two compliant
+entries with later drift, and a short-coverage critical alert with no position
+or stop mutation. Production build, typecheck and scoped lint passed; 2070/2071
+tests passed (known fetch-retry timeout). No deployment, live order or settings
+change. After a separately approved release, check the standalone verifier
+and the first scheduled heartbeat.
+
+---
+
 ## 2026-12-15 - Phase 6 monitoring installed on the Pi; natural acceptance pending
 
 Phases 4-6 committed and pushed as `8244236`. The user approved the monitoring

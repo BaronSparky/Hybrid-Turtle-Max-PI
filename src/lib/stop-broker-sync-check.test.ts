@@ -1,325 +1,174 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest';
-import type { StopDriftReport } from './stop-broker-sync-check';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { checkStopBrokerSync, verifyNightlyStops } from './stop-broker-sync-check';
 
-// Mock prisma before importing the module under test
-vi.mock('./prisma', () => ({
-  default: {
-    position: {
-      findMany: vi.fn(),
-      update: vi.fn(),
-    },
-  },
+const { findUnique, update, sendAlert } = vi.hoisted(() => ({
+  findUnique: vi.fn(), update: vi.fn(), sendAlert: vi.fn(),
 }));
+vi.mock('./prisma', () => ({ default: { user: { findUnique }, position: { update } } }));
+vi.mock('./crypto', () => ({ decryptField: (value: string) => value }));
+vi.mock('./alert-service', () => ({ sendAlert }));
 
-import prisma from './prisma';
-import { checkStopBrokerSync } from './stop-broker-sync-check';
+const ticker = 'TEST_US_EQ';
+const instrument = { ticker, isin: 'US0000000001', currency: 'USD' };
+const position = {
+  accountType: 'invest', shares: 0.32, currentStop: 161.8037719726562, t212Ticker: ticker,
+  stock: { ticker: 'TEST', t212Ticker: ticker, currency: 'USD' },
+};
+const account = {
+  t212Connected: true, t212ApiKey: 'invest', t212AccountId: '10', t212Environment: 'demo',
+  t212IsaConnected: false, t212IsaApiKey: 'isa', t212IsaAccountId: '20',
+  positions: [position],
+};
+const order = {
+  ticker, instrument, type: 'STOP', side: 'SELL', quantity: -0.32, filledQuantity: 0,
+  status: 'NEW', timeInForce: 'GOOD_TILL_CANCEL', stopPrice: 161.803772,
+};
 
-const mockFindMany = prisma.position.findMany as ReturnType<typeof vi.fn>;
-const mockUpdate = prisma.position.update as ReturnType<typeof vi.fn>;
-
-function makePosition(
-  ticker: string,
-  currentStop: number,
-  t212Ticker?: string,
-  entryPrice = 100,
-  initialRisk = 10,
-) {
+function broker() {
   return {
-    id: `pos-${ticker}`,
-    currentStop,
-    t212Ticker: t212Ticker ?? null,
-    stopLoss: currentStop,
-    entryPrice,
-    initialRisk,
-    stock: { ticker, t212Ticker: t212Ticker ?? `${ticker}_EQ`, currency: 'USD' },
+    summary: { id: 10 }, holdings: [{ instrument, quantity: 0.32 }],
+    orders: [structuredClone(order)], failOrders: false,
   };
 }
-
-function makeClient(pendingOrders: Array<{ ticker: string; stopPrice: number }>) {
-  return {
-    type: 'invest' as const,
-    client: {
-      getPendingOrders: vi.fn().mockResolvedValue(
-        pendingOrders.map((o) => ({
-          ticker: o.ticker,
-          type: 'STOP',
-          side: 'SELL',
-          stopPrice: o.stopPrice,
-        }))
-      ),
-    } as any,
-  };
-}
+let invest: ReturnType<typeof broker>;
+let isa: ReturnType<typeof broker>;
+const requests = vi.fn(async (url: string, options: RequestInit) => {
+  if (options.method !== 'GET') throw new Error('Unexpected broker mutation');
+  const client = new Headers(options.headers).get('Authorization') === 'isa' ? isa : invest;
+  switch (new URL(url).pathname) {
+    case '/api/v0/equity/account/summary': return Response.json(client.summary);
+    case '/api/v0/equity/positions': return Response.json(client.holdings);
+    case '/api/v0/equity/orders': return client.failOrders
+      ? new Response('sensitive broker error', { status: 503 }) : Response.json(client.orders);
+    default: throw new Error('Unexpected broker route');
+  }
+});
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubGlobal('fetch', requests);
+  vi.stubEnv('ENABLE_DRIFT_AUTOCORRECT', 'true');
+  vi.stubEnv('BROKER_ADAPTER', '');
+  findUnique.mockResolvedValue(account);
+  invest = broker();
+  isa = broker();
+  isa.summary.id = 20;
 });
 
-describe('checkStopBrokerSync', () => {
-  it('returns empty report when no positions exist', async () => {
-    mockFindMany.mockResolvedValue([]);
+afterEach(() => {
+  expect(update).not.toHaveBeenCalled();
+  expect(requests.mock.calls.every(([, options]) => options.method === 'GET')).toBe(true);
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
-    const report = await checkStopBrokerSync([makeClient([])]);
-    expect(report.checked).toBe(0);
-    expect(report.mismatches).toHaveLength(0);
-    expect(report.corrected).toBe(0);
-    expect(report.errors).toHaveLength(0);
+describe('nightly stop verification', () => {
+  it('checks a no-raise night, accepts broker precision and scopes the query to this user', async () => {
+    const report = await verifyNightlyStops('owner', []);
+    expect(report).toMatchObject({ status: 'VERIFIED', checked: 1, verified: 1, issues: [], errors: [] });
+    expect(findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'owner' } }));
+    expect(requests).toHaveBeenCalledTimes(3);
+    expect(sendAlert).not.toHaveBeenCalled();
   });
 
-  it('reports MATCHED when DB and broker stops are within 1%', async () => {
-    mockFindMany.mockResolvedValue([makePosition('AAPL', 100, 'AAPL_EQ')]);
-
-    const report = await checkStopBrokerSync([
-      makeClient([{ ticker: 'AAPL_EQ', stopPrice: 100.5 }]),
-    ]);
-
-    expect(report.checked).toBe(1);
-    expect(report.mismatches).toHaveLength(0);
+  it('does not use an ISA order to protect the same Invest ticker, or vice versa', async () => {
+    findUnique.mockResolvedValue({ ...account, t212IsaConnected: true, positions: [position, { ...position, accountType: 'isa' }] });
+    invest.orders = [];
+    const report = await checkStopBrokerSync('owner');
+    expect(report).toMatchObject({ status: 'MISMATCH', checked: 2, verified: 1 });
+    expect(report.issues).toEqual([{ account: 'invest', ticker: 'TEST', reason: 'no pending STOP/SELL' }]);
+    expect(requests).toHaveBeenCalledTimes(6);
   });
 
-  it('reports NO_BROKER_STOP when T212 has no pending stop for position', async () => {
-    mockFindMany.mockResolvedValue([makePosition('AAPL', 100, 'AAPL_EQ')]);
-
-    const report = await checkStopBrokerSync([makeClient([])]);
-
-    expect(report.checked).toBe(1);
-    expect(report.mismatches).toHaveLength(1);
-    expect(report.mismatches[0]).toMatchObject({
-      ticker: 'AAPL',
-      driftDirection: 'NO_BROKER_STOP',
-      brokerStop: null,
-      corrected: false,
-    });
+  it('reports wrong-account and unreadable snapshots as unverified, never as protected or missing', async () => {
+    invest.summary.id = 99;
+    expect(await checkStopBrokerSync('owner')).toMatchObject({ status: 'UNVERIFIED', issues: [], verified: 0 });
+    invest.summary.id = 10;
+    invest.failOrders = true;
+    const alerts: string[] = [];
+    const report = await verifyNightlyStops('owner', alerts);
+    expect(report).toMatchObject({ status: 'UNVERIFIED', verified: 0, issues: [] });
+    expect(alerts[0]).toContain('pending orders failed');
+    expect(alerts[0]).not.toContain('sensitive broker error');
+    expect(sendAlert).toHaveBeenCalledWith(expect.objectContaining({ type: 'STOP_MISMATCH', priority: 'CRITICAL' }));
   });
 
-  it('reports DB_HIGHER when DB stop exceeds broker stop by >1%', async () => {
-    // DB has 110, broker has 100 — 10% drift, DB is higher
-    mockFindMany.mockResolvedValue([makePosition('GEV', 110, 'GEV_EQ')]);
-
-    const report = await checkStopBrokerSync([
-      makeClient([{ ticker: 'GEV_EQ', stopPrice: 100 }]),
-    ]);
-
-    expect(report.checked).toBe(1);
-    expect(report.mismatches).toHaveLength(1);
-    expect(report.mismatches[0]).toMatchObject({
-      ticker: 'GEV',
-      driftDirection: 'DB_HIGHER',
-      dbStop: 110,
-      brokerStop: 100,
-      corrected: false,
-    });
-    expect(report.mismatches[0].driftPct).toBeGreaterThan(1);
+  it('does not claim complete success when only one connected account could be read', async () => {
+    findUnique.mockResolvedValue({ ...account, t212IsaConnected: true });
+    isa.failOrders = true;
+    const report = await checkStopBrokerSync('owner');
+    expect(report).toMatchObject({ status: 'UNVERIFIED', verified: 1 });
+    expect(report.errors[0]).toContain('isa');
   });
 
-  it('reports DB_LOWER when broker stop exceeds DB stop by >1%', async () => {
-    // DB has 90, broker has 100 — DB is more conservative
-    mockFindMany.mockResolvedValue([makePosition('SLAB', 90, 'SLAB_EQ')]);
-
-    const report = await checkStopBrokerSync([
-      makeClient([{ ticker: 'SLAB_EQ', stopPrice: 100 }]),
-    ]);
-
-    expect(report.checked).toBe(1);
-    expect(report.mismatches).toHaveLength(1);
-    expect(report.mismatches[0]).toMatchObject({
-      ticker: 'SLAB',
-      driftDirection: 'DB_LOWER',
-      dbStop: 90,
-      brokerStop: 100,
-      corrected: false,
-    });
+  it('does not count a shared account ID twice or assume an unknown account is Invest', async () => {
+    findUnique.mockResolvedValue({ ...account, t212IsaConnected: true, t212IsaAccountId: '10' });
+    expect((await checkStopBrokerSync('owner')).status).toBe('UNVERIFIED');
+    expect(requests).not.toHaveBeenCalled();
+    findUnique.mockResolvedValue({ ...account, positions: [{ ...position, accountType: null }] });
+    const report = await checkStopBrokerSync('owner');
+    expect(report.verified).toBe(0);
+    expect(report.errors[0]).toContain('unknown account type');
   });
 
-  describe('auto-correction', () => {
-    it('auto-corrects DB_HIGHER when autoCorrect=true', async () => {
-      // Entry $1100, initialRisk $80 → broker stop $1039.30 is below entry → INITIAL
-      mockFindMany.mockResolvedValue([makePosition('GEV', 1088.54, 'GEV_EQ', 1100, 80)]);
-      mockUpdate.mockResolvedValue({});
-
-      const report = await checkStopBrokerSync(
-        [makeClient([{ ticker: 'GEV_EQ', stopPrice: 1039.30 }])],
-        true // autoCorrect
-      );
-
-      expect(report.corrected).toBe(1);
-      expect(report.mismatches).toHaveLength(1);
-      expect(report.mismatches[0]).toMatchObject({
-        ticker: 'GEV',
-        driftDirection: 'DB_HIGHER',
-        corrected: true,
-      });
-
-      // Verify the DB update was called with broker's stop and inferred level
-      expect(mockUpdate).toHaveBeenCalledWith({
-        where: { id: 'pos-GEV' },
-        data: {
-          currentStop: 1039.30,
-          stopLoss: 1039.30,
-          protectionLevel: 'INITIAL',
-        },
-      });
-    });
-
-    it('does NOT auto-correct DB_LOWER even when autoCorrect=true', async () => {
-      // DB is more conservative (lower stop) — safe, do not touch
-      mockFindMany.mockResolvedValue([makePosition('APLS', 90, 'APLS_EQ')]);
-
-      const report = await checkStopBrokerSync(
-        [makeClient([{ ticker: 'APLS_EQ', stopPrice: 100 }])],
-        true
-      );
-
-      expect(report.corrected).toBe(0);
-      expect(report.mismatches).toHaveLength(1);
-      expect(report.mismatches[0]).toMatchObject({
-        driftDirection: 'DB_LOWER',
-        corrected: false,
-      });
-      expect(mockUpdate).not.toHaveBeenCalled();
-    });
-
-    it('infers correct protection level when broker stop is above entry', async () => {
-      // Entry $900, initialRisk $50 → broker stop $960 → stopR = 1.2 → LOCK_1R_TRAIL
-      mockFindMany.mockResolvedValue([makePosition('SLAB', 990, 'SLAB_EQ', 900, 50)]);
-      mockUpdate.mockResolvedValue({});
-
-      const report = await checkStopBrokerSync(
-        [makeClient([{ ticker: 'SLAB_EQ', stopPrice: 960 }])],
-        true
-      );
-
-      expect(report.corrected).toBe(1);
-      expect(mockUpdate).toHaveBeenCalledWith({
-        where: { id: 'pos-SLAB' },
-        data: {
-          currentStop: 960,
-          stopLoss: 960,
-          protectionLevel: 'LOCK_1R_TRAIL', // NOT 'INITIAL' — inferred from stop position
-        },
-      });
-    });
-
-    it('does NOT auto-correct when autoCorrect=false (default)', async () => {
-      mockFindMany.mockResolvedValue([makePosition('GEV', 110, 'GEV_EQ')]);
-
-      const report = await checkStopBrokerSync([
-        makeClient([{ ticker: 'GEV_EQ', stopPrice: 100 }]),
-      ]);
-
-      expect(report.corrected).toBe(0);
-      expect(report.mismatches[0].corrected).toBe(false);
-      expect(mockUpdate).not.toHaveBeenCalled();
-    });
-
-    it('does NOT auto-correct NO_BROKER_STOP', async () => {
-      mockFindMany.mockResolvedValue([makePosition('AAPL', 100, 'AAPL_EQ')]);
-
-      const report = await checkStopBrokerSync([makeClient([])], true);
-
-      expect(report.corrected).toBe(0);
-      expect(report.mismatches[0]).toMatchObject({
-        driftDirection: 'NO_BROKER_STOP',
-        corrected: false,
-      });
-      expect(mockUpdate).not.toHaveBeenCalled();
-    });
-
-    it('records error and does not mark corrected when DB update fails', async () => {
-      mockFindMany.mockResolvedValue([makePosition('GEV', 110, 'GEV_EQ')]);
-      mockUpdate.mockRejectedValue(new Error('DB write failed'));
-
-      const report = await checkStopBrokerSync(
-        [makeClient([{ ticker: 'GEV_EQ', stopPrice: 100 }])],
-        true
-      );
-
-      expect(report.corrected).toBe(0);
-      expect(report.mismatches[0].corrected).toBe(false);
-      expect(report.errors).toContain('Failed to auto-correct GEV: DB write failed');
-    });
+  it('keeps the nightly report available after database and notification failures', async () => {
+    findUnique.mockRejectedValueOnce(new Error('unavailable'));
+    sendAlert.mockRejectedValueOnce(new Error('delivery failed'));
+    const alerts: string[] = [];
+    const report = await verifyNightlyStops('owner', alerts);
+    expect(report.status).toBe('UNVERIFIED');
+    expect(report.errors).toHaveLength(2);
+    expect(alerts[0]).toContain('Cannot verify positions');
+    expect(requests).not.toHaveBeenCalled();
   });
 
-  describe('edge cases', () => {
-    it('skips positions without t212Ticker', async () => {
-      const pos = makePosition('PRIVATE', 100);
-      pos.t212Ticker = null;
-      pos.stock.t212Ticker = null as any;
-      mockFindMany.mockResolvedValue([pos]);
+  it('accepts only the remaining shares of a partially filled stop', async () => {
+    invest.orders = [{ ...order, status: 'PARTIALLY_FILLED', quantity: -0.42, filledQuantity: -0.1 }];
+    expect((await checkStopBrokerSync('owner')).status).toBe('VERIFIED');
+    invest.orders[0].filledQuantity = 0.15;
+    expect((await checkStopBrokerSync('owner')).issues[0].reason).toContain('stop covers');
+  });
 
-      const report = await checkStopBrokerSync([makeClient([])]);
-      expect(report.checked).toBe(0);
-    });
+  it.each([
+    ['duplicate', [order, order]],
+    ['STOP/SELL', [{ ...order, side: 'BUY' }]],
+    ['STOP/SELL', [{ ...order, type: 'STOP_LIMIT' }]],
+    ['status', [{ ...order, status: 'CANCELLING' }]],
+    ['status', [{ ...order, status: 'UNCONFIRMED' }]],
+    ['validity', [{ ...order, timeInForce: 'DAY' }]],
+    ['covers', [{ ...order, quantity: -0.33 }]],
+    ['covers', [{ ...order, quantity: -0.31 }]],
+    ['stop price', [{ ...order, stopPrice: 161.78 }]],
+    ['stop price', [{ ...order, stopPrice: 162 }]],
+    ['instrument', [{ ...order, instrument: { ...instrument, isin: 'OTHER' } }]],
+  ] as const)('reports %s mismatch without correcting anything', async (reason, orders) => {
+    invest.orders = [...orders];
+    const report = await checkStopBrokerSync('owner');
+    expect(report.status).toBe('MISMATCH');
+    expect(report.verified).toBe(0);
+    expect(report.issues[0].reason).toContain(reason);
+  });
 
-    it('uses position t212Ticker over stock t212Ticker when both exist', async () => {
-      const pos = makePosition('AAPL', 100, 'AAPL_POS_EQ');
-      pos.stock.t212Ticker = 'AAPL_STOCK_EQ';
-      mockFindMany.mockResolvedValue([pos]);
+  it('uses fresh broker holdings, not just local shares, and alerts even without an adjustment', async () => {
+    invest.holdings[0].quantity = 0.4;
+    const report = await verifyNightlyStops('owner', []);
+    expect(report.issues.map(i => i.reason)).toEqual(['holding 0.4 vs local 0.32 shares', 'stop covers 0.32 of 0.4 shares']);
+    expect(sendAlert).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('TEST (invest)') }));
+  });
 
-      const report = await checkStopBrokerSync([
-        makeClient([{ ticker: 'AAPL_POS_EQ', stopPrice: 100 }]),
-      ]);
+  it('detects an untracked holding and missing protection even with an empty local book', async () => {
+    findUnique.mockResolvedValue({ ...account, positions: [] });
+    invest.orders = [];
+    const report = await checkStopBrokerSync('owner');
+    expect(report.issues.map(i => i.reason)).toEqual(['no matching local position', 'no pending STOP/SELL']);
+  });
 
-      // Should match on position's t212Ticker, not stock's
-      expect(report.checked).toBe(1);
-      expect(report.mismatches).toHaveLength(0);
-    });
-
-    it('handles multiple positions with mixed drift directions', async () => {
-      mockFindMany.mockResolvedValue([
-        makePosition('AAPL', 110, 'AAPL_EQ'),  // DB_HIGHER
-        makePosition('SLAB', 90, 'SLAB_EQ'),   // DB_LOWER
-        makePosition('GEV', 100, 'GEV_EQ'),    // MATCHED (within 1%)
-      ]);
-
-      const report = await checkStopBrokerSync([
-        makeClient([
-          { ticker: 'AAPL_EQ', stopPrice: 100 },
-          { ticker: 'SLAB_EQ', stopPrice: 100 },
-          { ticker: 'GEV_EQ', stopPrice: 100.5 },
-        ]),
-      ]);
-
-      expect(report.checked).toBe(3);
-      expect(report.mismatches).toHaveLength(2);
-      expect(report.mismatches.map((m) => m.driftDirection)).toContain('DB_HIGHER');
-      expect(report.mismatches.map((m) => m.driftDirection)).toContain('DB_LOWER');
-    });
-
-    it('handles T212 client fetch failure gracefully', async () => {
-      mockFindMany.mockResolvedValue([makePosition('AAPL', 100, 'AAPL_EQ')]);
-
-      const failingClient = {
-        type: 'invest' as const,
-        client: {
-          getPendingOrders: vi.fn().mockRejectedValue(new Error('Network timeout')),
-        } as any,
-      };
-
-      const report = await checkStopBrokerSync([failingClient]);
-      expect(report.errors).toHaveLength(1);
-      expect(report.errors[0]).toContain('Network timeout');
-    });
-
-    it('merges pending stops from multiple T212 clients', async () => {
-      mockFindMany.mockResolvedValue([
-        makePosition('AAPL', 100, 'AAPL_EQ'),
-        makePosition('SLAB', 100, 'SLAB_EQ'),
-      ]);
-
-      const investClient = makeClient([{ ticker: 'AAPL_EQ', stopPrice: 100 }]);
-      const isaClient = {
-        type: 'isa' as const,
-        client: {
-          getPendingOrders: vi.fn().mockResolvedValue([
-            { ticker: 'SLAB_EQ', type: 'STOP', side: 'SELL', stopPrice: 100 },
-          ]),
-        } as any,
-      };
-
-      const report = await checkStopBrokerSync([investClient, isaClient]);
-      expect(report.checked).toBe(2);
-      expect(report.mismatches).toHaveLength(0);
-    });
+  it('does not silently skip missing mappings or unavailable connections', async () => {
+    findUnique.mockResolvedValue({ ...account, positions: [{ ...position, t212Ticker: null, stock: { ...position.stock, t212Ticker: null } }] });
+    expect((await checkStopBrokerSync('owner')).issues[0].reason).toContain('no broker ticker');
+    findUnique.mockResolvedValue({ ...account, t212Connected: false });
+    expect((await checkStopBrokerSync('owner')).status).toBe('UNVERIFIED');
+    findUnique.mockResolvedValue({ ...account, t212Connected: false, positions: [] });
+    expect((await checkStopBrokerSync('owner')).status).toBe('NOT_CONFIGURED');
   });
 });

@@ -635,6 +635,7 @@ The nightly cron executes at **9:30 PM UK time**, Monday–Friday.
 | 6 | Equity snapshot + pyramid-up checks (rate-limited: once per 6 hours) |
 | 6b | Equity milestone advisory (£1K/£2K/£5K thresholds → Telegram + in-app notification) |
 | 7 | Snapshot sync — full universe refresh + top 15 READY candidates |
+| 7f | Verify Trading 212 stop coverage independently of stop adjustments |
 | 8 | Send Telegram summary with health, regime, positions, stops, alerts |
 | 9 | Write heartbeat (SUCCESS / PARTIAL / FAILED with step-level results) |
 
@@ -646,6 +647,29 @@ The nightly cron executes at **9:30 PM UK time**, Monday–Friday.
 - **FAILED** — critical failure (red on dashboard)
 
 **Watchdog:** A separate `watchdog.ts` script (`watchdog-task.bat`) runs daily at 10:00 AM. If no nightly heartbeat exists within 26 hours, it sends a Telegram alert.
+
+### Nightly broker protection
+
+Both nightly paths re-read the final open positions and check each connected
+Trading 212 account, even when no stop was raised. The check uses account
+summary, holdings and pending orders, not the earlier stop submission log.
+It requires a matching account ID, instrument and share count, exactly one
+active good-till-cancelled STOP/SELL, and remaining quantity (after fills)
+covering the holding. The stop price must differ from the stored price by
+less than 0.005 in instrument units, matching the broker client's precision.
+
+The heartbeat's `stopVerification` distinguishes `VERIFIED`, `MISMATCH`,
+`UNVERIFIED` (for example, a failed broker read) and `NOT_CONFIGURED` (no
+connection or open positions). A problem generates a critical in-app alert
+and prevents a successful nightly heartbeat. Telegram follows the configured
+notification mode; trade-only mode does not send general warnings. Check
+the affected account's pending orders manually. A confirmed stop is not a
+guarantee of the execution price.
+
+To check without running nightly, use `node --import tsx scripts/verify-stop-broker-sync.ts`
+on the configured host. Only `VERIFIED` exits zero. Verification never changes
+orders or stored stops; `ENABLE_DRIFT_AUTOCORRECT` is retired. The existing
+stop-raising and protection automation runs separately.
 
 ### Manual Trigger
 
@@ -675,6 +699,22 @@ Or call the API directly: `POST /api/nightly` with `{"userId": "default-user"}`.
 | H2 | API Connectivity | System |
 | H3 | Database Integrity | System |
 | H4 | Cron Job Active | System |
+
+**C3: position sizing.** The Pre-Trade Checklist uses each holding's current
+GBP market value, including for a single holding. The denominator is the
+greater of account equity (including cash) and non-hedge invested value,
+as in the position-size gate. A missing GBP mark is reported as unavailable.
+
+- **Allocation drift**: the original fill was within its recorded limit,
+  but the current allocation exceeds today's cap.
+- **Entry cap exceeded**: the GBP fill exceeded the cap at entry, even if
+  today's allocation is lower.
+- **Entry size unverified**: the monitor cannot match a unique entry fill
+  to a successful auto-trade decision with the same position ID, recorded
+  equity and position-size cap. It does not assume that today's equity,
+  profile or FX rate applied at entry.
+
+These are review warnings, not orders to sell or rebalance.
 
 ---
 

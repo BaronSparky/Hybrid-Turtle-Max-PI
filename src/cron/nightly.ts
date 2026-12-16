@@ -27,7 +27,7 @@
  */
 
 import prisma from '@/lib/prisma';
-import { runHealthCheck } from '@/lib/health-check';
+import { runHealthCheck, type HealthCheckReport } from '@/lib/health-check';
 import { generateStopRecommendations, generateTrailingStopRecommendations, updateStopLoss } from '@/lib/stop-manager';
 import { decideStopCommit } from '@/lib/nightly-stop-apply';
 import { sendNightlySummary } from '@/lib/telegram';
@@ -57,6 +57,7 @@ import { preCacheEarningsBatch } from '@/lib/earnings-calendar';
 import { getRiskBudget, canPyramid, calculatePyramidAddSize, validateRiskGates } from '@/lib/risk-gates';
 import { calculateRMultiple } from '@/lib/position-sizer';
 import { sendAlert } from '@/lib/alert-service';
+import { verifyNightlyStops } from '@/lib/stop-broker-sync-check';
 import { backupDatabase } from '@/lib/db-backup';
 import { isAutoTradingEnabled } from '../../packages/workflow/src';
 import { Trading212Client } from '@/lib/trading212';
@@ -268,7 +269,7 @@ async function runNightlyProcess() {
     console.log('  [1/9] Running health check...');
     startStep('1', 'Health check');
     log.info('Step 1: Health check');
-    let healthReport: { overall: string; checks: Record<string, string>; results: unknown[]; timestamp: Date } = {
+    let healthReport: HealthCheckReport = {
       overall: 'YELLOW', checks: {}, results: [], timestamp: new Date(),
     };
     try {
@@ -873,69 +874,6 @@ async function runNightlyProcess() {
     // commit, so the DB never overstates broker protection. Steps 3c–3f run on
     // the broker-confirmed committed stops.
 
-    // Step 3h: Stop–Broker sync check — compare DB stops vs T212 pending orders
-    if (process.env.BROKER_ADAPTER === 'trading212') {
-      try {
-        const { checkStopBrokerSync } = await import('@/lib/stop-broker-sync-check');
-        const t212Clients: { type: string; client: typeof import('@/lib/trading212').Trading212Client.prototype }[] = [];
-        for (const acctType of ['invest', 'isa'] as T212AccountType[]) {
-          const c = await getNightlyT212Client(userId, acctType);
-          if (c) t212Clients.push({ type: acctType, client: c });
-        }
-        if (t212Clients.length > 0) {
-          // M-1 fix (2026-05-17): drift auto-correct is OFF by default. The
-          // previous behaviour silently re-wrote DB stops down to match the
-          // broker, bypassing the monotonic-stop invariant. Operators must
-          // explicitly opt in via ENABLE_DRIFT_AUTOCORRECT=true. When OFF,
-          // drift mismatches are reported and alerted but the DB is not
-          // mutated — operator decides whether to push DB→T212 or accept
-          // the broker's value via dashboard action.
-          const autoCorrectEnabled = process.env.ENABLE_DRIFT_AUTOCORRECT === 'true';
-          const driftReport = await checkStopBrokerSync(t212Clients, autoCorrectEnabled);
-          if (driftReport.mismatches.length > 0) {
-            for (const m of driftReport.mismatches) {
-              const dir = m.driftDirection === 'NO_BROKER_STOP'
-                ? 'NO T212 STOP'
-                : `DB:$${m.dbStop.toFixed(2)} vs T212:$${m.brokerStop?.toFixed(2)} (${m.driftPct.toFixed(1)}%)${m.corrected ? ' → AUTO-CORRECTED' : ''}`;
-              console.warn(`        ⚠ Stop drift: ${m.ticker} — ${dir}`);
-            }
-            const uncorrected = driftReport.mismatches.filter(m => !m.corrected);
-            // M-1: DB_HIGHER without auto-correct is a real risk — DB believes
-            // the stop is tighter than broker, which means: (a) stop-hit alerts
-            // may fire when no broker stop was hit, AND (b) the real per-trade
-            // risk is wider than the DB reports. Escalate these explicitly.
-            const dbHigherUncorrected = uncorrected.filter(m => m.driftDirection === 'DB_HIGHER');
-            if (dbHigherUncorrected.length > 0) {
-              const detail = dbHigherUncorrected
-                .map(m => `${m.ticker} (DB:$${m.dbStop.toFixed(2)} > T212:$${m.brokerStop?.toFixed(2)}, ${m.driftPct.toFixed(1)}%)`)
-                .join('; ');
-              alerts.push(`🚨 ${dbHigherUncorrected.length} stop(s) DB > T212 — broker is LOOSER than DB. Push DB→T212 via dashboard, or set ENABLE_DRIFT_AUTOCORRECT=true. [${detail}]`);
-              await sendAlert({
-                type: 'STOP_MISMATCH',
-                title: `🚨 Stop drift: DB tighter than T212 (${dbHigherUncorrected.length})`,
-                message: `These positions show DB stop ABOVE T212 stop. Realised risk is wider than DB reports. Push DB→T212 from dashboard, OR set ENABLE_DRIFT_AUTOCORRECT=true to accept the broker value. Affected: ${detail}`,
-                data: { mismatches: dbHigherUncorrected },
-                priority: 'CRITICAL',
-                telegramDedupeKey: `nightly:stop-drift-db-higher`,
-                telegramThrottleMs: 12 * 60 * 60 * 1000,
-              });
-            }
-            const otherUncorrected = uncorrected.filter(m => m.driftDirection !== 'DB_HIGHER');
-            if (otherUncorrected.length > 0) {
-              alerts.push(`⚠ ${otherUncorrected.length} stop(s) drifted from T212 — check manually`);
-            }
-            if (driftReport.corrected > 0) {
-              alerts.push(`✅ ${driftReport.corrected} stop(s) auto-corrected to match T212 (ENABLE_DRIFT_AUTOCORRECT=true)`);
-            }
-          } else {
-            console.log(`        Stop-broker sync: ${driftReport.checked} checked, all matched`);
-          }
-        }
-      } catch (error) {
-        console.warn('  [3h] Stop-broker sync check failed:', (error as Error).message);
-      }
-    }
-
     // Step 4: Detect laggards + collect alerts
     console.log('  [4/9] Detecting laggards...');
     startStep('4', 'Laggard detection');
@@ -945,6 +883,8 @@ async function runNightlyProcess() {
 
     if (healthReport.overall === 'RED') alerts.push('Health check is RED — review issues before trading');
     if (healthReport.overall === 'YELLOW') alerts.push('Health check has warnings');
+    const sizeWarning = healthReport.results.find(r => r.id === 'C3' && r.status !== 'GREEN');
+    if (sizeWarning) alerts.push(`Position sizes: ${sizeWarning.message}`);
     if (stopChanges.length > 0) alerts.push(`${stopChanges.length} R-based stop-loss updates auto-applied`);
     if (trailingStopChanges.length > 0) alerts.push(`${trailingStopChanges.length} trailing ATR stops auto-applied`);
     if (gapRiskAlerts.length > 0) alerts.push(`${gapRiskAlerts.length} HIGH_RISK position(s) with overnight gap > 2× ATR%`);
@@ -2109,6 +2049,14 @@ async function runNightlyProcess() {
       }
     }
 
+    // Re-read the final book after stop updates and any pyramid fills, even on no-raise nights.
+    startStep('7f', 'Broker stop verification');
+    const stopVerification = await verifyNightlyStops(userId, alerts);
+    if (stopVerification.status === 'MISMATCH' || stopVerification.status === 'UNVERIFIED') {
+      hadFailure = true;
+      markStepFailed(stopVerification.status);
+    }
+
     // Step 8: Send Telegram summary (isolated — failure doesn't block heartbeat)
     console.log('  [8/9] Sending Telegram summary...');
     startStep('8', 'Telegram alert');
@@ -2200,6 +2148,7 @@ async function runNightlyProcess() {
           telegramSent,
           hadFailure,
           stepResults,
+          stopVerification,
           snapshotSync,
           positionSync: {
             checked: positionSyncResult.checked,

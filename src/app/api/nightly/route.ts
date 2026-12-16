@@ -10,13 +10,14 @@ export const dynamic = 'force-dynamic';
 
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
-import { runHealthCheck } from '@/lib/health-check';
+import { runHealthCheck, type HealthCheckReport } from '@/lib/health-check';
 import { generateStopRecommendations, generateTrailingStopRecommendations, updateStopLoss } from '@/lib/stop-manager';
 import { sendNightlySummary } from '@/lib/telegram';
 import type { NightlyPositionDetail, NightlyStopChange, NightlyReadyCandidate, NightlyTriggerMetCandidate, NightlyLaggardAlert, NightlyClimaxAlert, NightlySwapAlert, NightlyWhipsawAlert, NightlyBreadthAlert, NightlyMomentumAlert, NightlyPyramidAlert, NightlyBreakoutFailureAlert } from '@/lib/telegram';
 import { detectBreakoutFailures } from '@/lib/breakout-failure-detector';
 import type { BreakoutFailureResult } from '@/lib/breakout-failure-detector';
 import { sendAlert } from '@/lib/alert-service';
+import { verifyNightlyStops } from '@/lib/stop-broker-sync-check';
 import { normalizeBatchPricesToGBP, getDailyPrices, calculateADX, calculateATR, preCacheHistoricalData } from '@/lib/market-data';
 import { fetchWithFallback, toPriceRecord } from '@/lib/data-provider';
 import type { DataSourceHealth } from '@/lib/data-provider';
@@ -84,7 +85,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Step 1: Run health check
-    let healthReport: { overall: string; checks: Record<string, string>; results: unknown[]; timestamp: Date } = {
+    let healthReport: HealthCheckReport = {
       overall: 'YELLOW', checks: {}, results: [], timestamp: new Date(),
     };
     try {
@@ -293,6 +294,8 @@ export async function POST(request: NextRequest) {
     const alerts: string[] = [];
     if (healthReport.overall === 'RED') alerts.push('Health check is RED — review issues before trading');
     if (healthReport.overall === 'YELLOW') alerts.push('Health check has warnings');
+    const sizeWarning = healthReport.results.find(r => r.id === 'C3' && r.status !== 'GREEN');
+    if (sizeWarning) alerts.push(`Position sizes: ${sizeWarning.message}`);
     if (stopRecs.length > 0) alerts.push(`${stopRecs.length} R-based stop-loss updates recommended`);
     if (trailingStopChanges.length > 0) alerts.push(`${trailingStopChanges.length} trailing ATR stops auto-applied`);
     if (breakoutFailureAlerts.length > 0) alerts.push(`⚠️ ${breakoutFailureAlerts.length} breakout failure(s) — consider exiting`);
@@ -703,6 +706,9 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    const stopVerification = await verifyNightlyStops(userId, alerts);
+    const stopCheckFailed = stopVerification.status === 'MISMATCH' || stopVerification.status === 'UNVERIFIED';
+
     // Step 8: Send Telegram summary
     try {
       await sendNightlySummary({
@@ -748,7 +754,7 @@ export async function POST(request: NextRequest) {
     await prisma.heartbeat.create({
       data: {
         kind: 'NIGHTLY',
-        status: hadFailure ? 'FAILED' : 'SUCCESS',
+        status: hadFailure ? 'FAILED' : stopCheckFailed ? 'PARTIAL' : 'SUCCESS',
         details: JSON.stringify({
           healthStatus: healthReport.overall,
           positionsChecked: positions.length,
@@ -756,7 +762,8 @@ export async function POST(request: NextRequest) {
           trailingStopsApplied: trailingStopChanges.length,
           alertsCount: alerts.length,
           snapshotSync,
-          hadFailure,
+          hadFailure: hadFailure || stopCheckFailed,
+          stopVerification,
           // Data source fallback chain health
           dataSource: {
             health: dataSourceHealth,
@@ -771,6 +778,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       healthStatus: healthReport.overall,
+      stopVerification,
       positionsChecked: positions.length,
       stopRecommendations: stopRecs,
       trailingStopChanges,

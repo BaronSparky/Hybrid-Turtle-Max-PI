@@ -11,6 +11,7 @@
 // ============================================================
 
 import type { HealthStatus, HealthCheckResult, RiskProfileType } from '@/types';
+import { z } from 'zod';
 import { HEALTH_CHECK_ITEMS, RISK_PROFILES, SLEEVE_CAPS, CLUSTER_CAP, SECTOR_CAP, getProfileCaps } from '@/types';
 import { getBatchPrices, normalizeBatchPricesToGBP } from '@/lib/market-data';
 import { looksLikeValidT212Ticker } from '@/lib/t212-ticker-validator';
@@ -19,6 +20,8 @@ import prisma from './prisma';
 
 /** Shape of a position as loaded by the health-check Prisma query. */
 interface HealthCheckPosition {
+  id?: string;
+  tradeLogs?: { positionSizeGbp: number | null }[];
   entryPrice: number;
   shares: number;
   currentStop: number;
@@ -51,7 +54,14 @@ export async function runHealthCheck(userId: string): Promise<HealthCheckReport>
     include: {
       positions: {
         where: { status: 'OPEN' },
-        include: { stock: true, stopHistory: { orderBy: { createdAt: 'desc' }, take: 1 } },
+        include: {
+          stock: true,
+          stopHistory: { orderBy: { createdAt: 'desc' }, take: 1 },
+          tradeLogs: {
+            where: { userId, tradeType: 'ENTRY', decision: 'TAKEN' },
+            select: { positionSizeGbp: true }, take: 2,
+          },
+        },
       },
     },
   });
@@ -98,7 +108,8 @@ export async function runHealthCheck(userId: string): Promise<HealthCheckReport>
   results.push(checkOpenRiskCap(user.positions, user.equity, user.riskProfile as RiskProfileType, livePrices, gbpPrices));
 
   // ---- C3: Valid Position Sizes ----
-  results.push(checkPositionSizes(user.positions, user.equity, user.riskProfile as RiskProfileType, livePrices, gbpPrices));
+  const entryLimits = await loadEntryLimits(user.positions);
+  results.push(checkPositionSizes(user.positions, user.equity, user.riskProfile as RiskProfileType, gbpPrices, entryLimits));
 
   // ---- D: Stop Monotonicity ----
   results.push(await checkStopMonotonicity(user.positions));
@@ -489,41 +500,115 @@ function checkOpenRiskCap(
   return { id: 'C2', label: 'Open Risk Within Cap', category: 'Risk', status: 'GREEN', message: `Open risk: ${riskPercent.toFixed(1)}% / ${profile.maxOpenRisk}%` };
 }
 
-function checkPositionSizes(
+interface EntryLimit {
+  equityGbp: number;
+  capPct: number;
+}
+
+const entryEvidence = z.object({
+  context: z.object({ risk: z.object({ equityGbp: z.number().positive() }) }),
+  attempts: z.array(z.object({
+    ticker: z.string(),
+    result: z.object({ success: z.boolean(), positionId: z.string().optional() }).nullish(),
+  })),
+  sizing: z.array(z.object({
+    ticker: z.string(),
+    gateResults: z.array(z.object({ gate: z.string(), limit: z.number().nullish() })),
+  })),
+});
+const decisionHeartbeat = z.object({ decisionEvidence: entryEvidence });
+
+// Only a successful attempt has the exact position ID. A nearby equity snapshot,
+// today's FX rate or the current profile cannot prove what the entry cap was.
+async function loadEntryLimits(positions: HealthCheckPosition[]) {
+  const ids = positions.flatMap(p => p.id && p.tradeLogs?.length === 1 ? [p.id] : []);
+  if (!ids.length) return new Map<string, EntryLimit>();
+  try {
+    const records = await prisma.heartbeat.findMany({
+      where: { kind: 'AUTO_TRADE', OR: ids.map(id => ({ details: { contains: `"positionId":"${id}"` } })) },
+      select: { details: true },
+    });
+    return recordedEntryLimits(records);
+  } catch (error) {
+    console.warn('[Health C3] Entry evidence unavailable:', error instanceof Error ? error.message : String(error));
+    return new Map<string, EntryLimit>();
+  }
+}
+
+export function recordedEntryLimits(records: { details: string | null }[]) {
+  const limits = new Map<string, EntryLimit>();
+  const seen = new Set<string>();
+  for (const { details } of records) {
+    if (!details) continue;
+    let data: unknown;
+    try {
+      data = JSON.parse(details);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      console.warn('[Health C3] Invalid decision heartbeat JSON');
+      continue;
+    }
+    const parsed = decisionHeartbeat.safeParse(data);
+    if (!parsed.success) {
+      console.warn('[Health C3] Incomplete decision heartbeat');
+      continue;
+    }
+    const { attempts, context, sizing } = parsed.data.decisionEvidence;
+    for (const { ticker, result } of attempts) {
+      if (!result?.success || !result.positionId) continue;
+      const id = result.positionId;
+      const gates = sizing.filter(s => s.ticker === ticker).flatMap(s => s.gateResults).filter(g => g.gate === 'Position Size');
+      const capPct = gates.length === 1 ? gates[0].limit : null;
+      if (seen.has(id) || !capPct || capPct <= 0 || capPct > 100) {
+        limits.delete(id);
+      } else {
+        limits.set(id, { equityGbp: context.risk.equityGbp, capPct });
+      }
+      seen.add(id);
+    }
+  }
+  return limits;
+}
+
+export function checkPositionSizes(
   positions: HealthCheckPosition[],
   equity: number,
   riskProfile: RiskProfileType,
-  livePrices?: Record<string, number>,
-  gbpPrices?: Record<string, number>
+  gbpPrices: Record<string, number>,
+  entryLimits: ReadonlyMap<string, EntryLimit> = new Map(),
 ): HealthCheckResult {
-  if (positions.length === 0) {
-    return { id: 'C3', label: 'Valid Position Sizes', category: 'Risk', status: 'GREEN', message: 'No open positions' };
-  }
-  // With fewer than 2 positions, size limits are not meaningful
-  if (positions.length < 2) {
-    return { id: 'C3', label: 'Valid Position Sizes', category: 'Risk', status: 'GREEN', message: 'Too few positions for size check' };
-  }
+  const check = { id: 'C3', label: 'Valid Position Sizes', category: 'Risk' } as const;
+  if (!positions.length) return { ...check, status: 'GREEN', message: 'No open positions' };
   const caps = getProfileCaps(riskProfile);
-  // Use mark-to-market prices (GBP-normalised where available) rather than stale entry prices
-  const totalValue = positions.reduce((sum: number, p: HealthCheckPosition) => {
-    const ticker = p.stock?.ticker;
-    const markPrice = ticker ? (gbpPrices?.[ticker] ?? livePrices?.[ticker] ?? p.entryPrice) : p.entryPrice;
-    return sum + markPrice * p.shares;
-  }, 0);
-  const oversized = positions.filter((p: HealthCheckPosition) => {
-    const ticker = p.stock?.ticker;
-    const markPrice = ticker ? (gbpPrices?.[ticker] ?? livePrices?.[ticker] ?? p.entryPrice) : p.entryPrice;
-    const posValue = markPrice * p.shares;
-    const pct = totalValue > 0 ? posValue / totalValue : 0;
-    const sleeve = p.stock?.sleeve || 'CORE';
-    const cap = caps.positionSizeCaps[sleeve] ?? 0.16;
-    return pct > cap;
-  });
-
-  if (oversized.length > 0) {
-    return { id: 'C3', label: 'Valid Position Sizes', category: 'Risk', status: 'YELLOW', message: `${oversized.length} position(s) exceed size limits (mark-to-market)` };
+  const marked = positions.map(p => ({ p, value: gbpPrices[p.stock.ticker] * p.shares }));
+  const invested = marked.reduce((sum, { p, value }) =>
+    p.stock.sleeve !== 'HEDGE' && Number.isFinite(value) && value > 0 ? sum + value : sum, 0);
+  const denominator = Math.max(Number.isFinite(equity) && equity > 0 ? equity : 0, invested);
+  const warnings: string[] = [];
+  for (const { p, value } of marked) {
+    const { ticker, sleeve } = p.stock;
+    const cap = caps.positionSizeCaps[sleeve];
+    const known = Number.isFinite(value) && value > 0 && Number.isFinite(denominator) && denominator > 0 && Number.isFinite(cap);
+    const current = known ? `${(value / denominator * 100).toFixed(2)}% now (cap ${cap * 100}%)` : 'current weight unavailable';
+    const limit = p.id ? entryLimits.get(p.id) : undefined;
+    const cost = p.tradeLogs?.length === 1 ? p.tradeLogs[0].positionSizeGbp : null;
+    const entryPct = limit && cost != null && Number.isFinite(cost) && cost > 0 ? cost / limit.equityGbp * 100 : null;
+    const entry = limit && entryPct !== null
+      ? `${entryPct.toFixed(2)}% at entry (cap ${limit.capPct}%)` : 'entry size unverified';
+    const name = p.accountType ? `${ticker} (${p.accountType})` : ticker;
+    if (limit && entryPct !== null && entryPct > limit.capPct) {
+      warnings.push(`${name}: entry cap exceeded; ${entry}; ${current}`);
+    } else if (!known) {
+      warnings.push(`${name}: ${current}; ${entry}`);
+    } else if (value / denominator > cap) {
+      const reason = entryPct === null ? 'above current cap' : 'allocation drift';
+      warnings.push(`${name}: ${reason}; ${current}; ${entry}`);
+    }
   }
-  return { id: 'C3', label: 'Valid Position Sizes', category: 'Risk', status: 'GREEN', message: 'All positions within size limits (mark-to-market)' };
+  return {
+    ...check, status: warnings.length ? 'YELLOW' : 'GREEN',
+    message: warnings.length ? warnings.join('; ') : 'All current position sizes within limits (GBP market value)',
+  };
 }
 
 async function checkStopMonotonicity(positions: HealthCheckPosition[]): Promise<HealthCheckResult> {

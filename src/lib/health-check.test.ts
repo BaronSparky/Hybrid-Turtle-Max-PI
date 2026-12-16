@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { checkStopIntegrity, checkConfigCoherence, checkSleeveLimits, checkOpenPositionUniqueness, tallyInvalidT212TickerRows, tallyInvalidYahooTickerRows } from './health-check';
+import { checkStopIntegrity, checkConfigCoherence, checkSleeveLimits, checkOpenPositionUniqueness, tallyInvalidT212TickerRows, tallyInvalidYahooTickerRows, checkPositionSizes, recordedEntryLimits } from './health-check';
 import type { RiskProfileType } from '@/types';
 
 // ── Helper: make a minimal position for health checks ──
@@ -33,6 +33,68 @@ function makePos(overrides: Partial<{
     stopHistory: [],
   };
 }
+
+describe('C3 position size evidence', () => {
+  const position = {
+    ...makePos({ ticker: 'ABC', shares: 0.5 }), id: 'abc-position',
+    accountType: 'invest', tradeLogs: [{ positionSizeGbp: 38 }],
+  };
+  function record(id = position.id) {
+    return { details: JSON.stringify({ decisionEvidence: {
+      context: { risk: { equityGbp: 200 } },
+      attempts: [{ ticker: 'ABC', result: { success: true, positionId: id } }],
+      sizing: [{ ticker: 'ABC', gateResults: [{ gate: 'Position Size', limit: 20 }] }],
+    } }) };
+  }
+
+  it('includes idle cash and uses GBP marks rather than native entry prices', () => {
+    const other = makePos({ ticker: 'XYZ', shares: 0.4 });
+    expect(checkPositionSizes([position, other], 200, 'SMALL_ACCOUNT', { ABC: 80, XYZ: 85 }).status).toBe('GREEN');
+  });
+
+  it('measures a single holding and distinguishes appreciation from a bad entry', () => {
+    const result = checkPositionSizes([position], 210, 'SMALL_ACCOUNT', { ABC: 86 }, recordedEntryLimits([record()]));
+    expect(result.status).toBe('YELLOW');
+    expect(result.message).toContain('ABC (invest): allocation drift');
+    expect(result.message).toContain('20.48% now');
+    expect(result.message).toContain('19.00% at entry');
+  });
+
+  it('flags an oversized fill even after the position returns inside the current cap', () => {
+    const oversized = { ...position, tradeLogs: [{ positionSizeGbp: 42 }] };
+    const result = checkPositionSizes([oversized], 250, 'AGGRESSIVE', { ABC: 80 }, recordedEntryLimits([record()]));
+    expect(result.status).toBe('YELLOW');
+    expect(result.message).toContain('entry cap exceeded');
+    expect(result.message).toContain('21.00% at entry (cap 20%)');
+    expect(result.message).toContain('16.00% now (cap 40%)');
+  });
+
+  it('does not infer a compliant entry from a different position, duplicate session or absent fill', () => {
+    for (const limits of [recordedEntryLimits([record('prior-position')]), recordedEntryLimits([record(), record()])]) {
+      const result = checkPositionSizes([position], 200, 'SMALL_ACCOUNT', { ABC: 100 }, limits);
+      expect(result.message).toContain('entry size unverified');
+      expect(result.message).not.toContain('allocation drift');
+    }
+    expect(checkPositionSizes([{ ...position, tradeLogs: [] }], 200, 'SMALL_ACCOUNT', { ABC: 100 },
+      recordedEntryLimits([record()])).message).toContain('entry size unverified');
+  });
+
+  it('reports unavailable marks instead of counting foreign currency as pounds', () => {
+    const result = checkPositionSizes([position], 200, 'SMALL_ACCOUNT', {});
+    expect(result.status).toBe('YELLOW');
+    expect(result.message).toContain('current weight unavailable');
+  });
+
+  it('uses invested value when it exceeds equity, without diluting exposure with HEDGE', () => {
+    const positions = [
+      makePos({ ticker: 'A', shares: 1 }), makePos({ ticker: 'B', shares: 1 }),
+      makePos({ ticker: 'H', shares: 1, sleeve: 'HEDGE' }),
+    ];
+    const check = checkPositionSizes(positions, 100, 'SMALL_ACCOUNT', { A: 40, B: 160, H: 100 });
+    expect(check.message).not.toContain('A:');
+    expect(check.message).toContain('B: above current cap; 80.00% now');
+  });
+});
 
 // ── checkStopIntegrity ──
 
