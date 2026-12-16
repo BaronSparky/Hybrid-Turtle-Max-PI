@@ -11,6 +11,34 @@ wrong without it.
 
 ---
 
+## 2026-12-16 - Allocation monitoring and stop verifier deployed to Pi
+
+User approved publication and Pi deployment. Source `1b42c4e`, production
+build `5k71p1tJmp-6BnlvZj97F` verified 10:14:53 GMT, before the 10:30 session.
+Installed the health and stop checks, standalone verifier, nightly cron and
+nightly API. Built on PC with the existing Pi Performance page from `d8d03fb`;
+offline research and local-only dashboard additions were not deployed.
+
+251 focused tests, lint, typecheck and scoped production build passed.
+Verified 675 unchanged build inputs, 61 model mappings, 1,136 installed
+hashes, 33 protected files, environment metadata, crontab and eight DB
+invariants including positions, stops, trades, executions and migrations.
+Service restarted normally, HTTP heartbeat 200, scheduler and timer active.
+Installed standalone verifier returned VERIFIED for both holdings at 10:15 GMT.
+Replaying the 07:55 GBP marks with the original entry records showed drift
+at GBP 211.18 equity and no breach at hypothetical GBP 250. Match by open
+position ID: a single historical heartbeat can contain multiple successful
+fills, including positions now closed. No manual trading or nightly job ran.
+
+Rollback: `/home/nigel/monitoring-release-20261216-1b42c4e/` retains
+`source-before`, `build-before`, package, manifests and pre/post checks.
+While cron is idle, stop the dashboard, restore the five original sources
+and matching `d8FJvTcOPGu2spe2qmvGc` build, then start and verify health.
+Never restore DB, settings or schedule. Pending: check `stopVerification`
+and step 7f in the next naturally scheduled 21:30 nightly heartbeat.
+
+---
+
 ## 2026-12-16 - Equity-aware sizing warnings and read-only stop verification (local)
 
 The user approved retiring downward drift correction. The new verifier never
